@@ -1,5 +1,5 @@
 # ============================================================
-# BOT V96 - FROM V84 + INSTAGRAM POLARIS CAROUSEL (V84 IG was yt-dlp -> gallery-dl -> Instaloader only; carousels failed. V85 adds V73 Polaris GraphQL FIRST: /api/graphql + /api/v1/media/info + /graphql/query, curl_cffi chrome + WARP + csrftoken/LSD, carousel_media in order. Instaloader stays as fallback. FB/TikTok/YouTube/Music untouched)
+# BOT V97 - FROM V96 + X MIXED CAROUSEL (fxtwitter) + MUSIC DOUBLE-TAP FIX (V84 IG was yt-dlp -> gallery-dl -> Instaloader only; carousels failed. V85 adds V73 Polaris GraphQL FIRST: /api/graphql + /api/v1/media/info + /graphql/query, curl_cffi chrome + WARP + csrftoken/LSD, carousel_media in order. Instaloader stays as fallback. FB/TikTok/YouTube/Music untouched)
 # STOP PATCHING V74/V75. This file is V35 exact, except for ONE isolated change:
 #  - YouTube ONLY: V51 method (web_embedded + WARP + impersonate), with DIRECT fallback if WARP fails.
 #  - TikTok: V35 exact. No WARP, no web_embedded, no impersonate, no extractor_args. TikTok was working in V35.
@@ -318,6 +318,7 @@ AD_KIND_BY_USER = {}
 MUSIC_WAITING = {}
 MUSIC_RESULTS = {}
 MUSIC_RETRY = {}
+MUSIC_DOWNLOADING = set()  # V97: (user_id, video_id) currently downloading - 2nd tap waits, no duplicate
 MUSIC_SEARCHING = {}  # V40 fix: was used but never defined -> NameError killed button
 
 MAX_CONCURRENT_SHORT = 3
@@ -4054,6 +4055,83 @@ def download_youtube_post(url, output_dir, cap_bytes):
     return []
 
 
+
+# ============================================================
+# V97 X / TWITTER MIXED CAROUSEL - fxtwitter FIRST.
+# A tweet can hold 1 video + up to 3 photos (like the screenshots
+# in the user's report). yt-dlp reports such a tweet as a SINGLE
+# video (photos hidden), so download_carousel used to return []
+# and the caller fell back to ONE file (the poster / one image).
+# fxtwitter's free API returns ALL media of a public tweet in
+# post order, no auth, so it is tried FIRST for X only.
+# If it fails (API down, deleted/private tweet), fall through
+# to the existing yt-dlp -> gallery-dl chain. Nothing else changes.
+# ============================================================
+def _x_dedupe_files(paths):
+    """V97: drop exact-duplicate files (same size + same md5). Unlike the FB
+    dedupe, do NOT drop near-duplicates - X carousel screenshots of comment
+    threads look alike but are all different content the user wants."""
+    _kept, _seen = [], set()
+    for _p in paths or []:
+        try:
+            if not _p or not os.path.exists(_p):
+                continue
+            _key = (os.path.getsize(_p), hashlib.md5(open(_p, "rb").read()).hexdigest())
+            if _key in _seen:
+                try: os.remove(_p)
+                except Exception: pass
+                continue
+            _seen.add(_key)
+            _kept.append(_p)
+        except Exception:
+            continue
+    return _kept
+
+
+def _x_via_fxtwitter(url, folder, cap_bytes):
+    """V97: return [paths] in post order for an X/Twitter status, else []."""
+    try:
+        _m = re.search(r"/(?:status|statuses)/(\d+)", url or "")
+        if not _m:
+            return []
+        _sid = _m.group(1)
+        _r = requests.get(f"https://api.fxtwitter.com/status/{_sid}",
+                          headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+        if _r.status_code != 200:
+            return []
+        _j = _r.json() or {}
+        _tweet = _j.get("tweet") or {}
+        _media = _tweet.get("media") or {}
+        # media.all is post order (video + photos mixed). Fall back to
+        # photos + videos if `all` is missing (order lost, but all items kept).
+        _items = _media.get("all") or ((_media.get("photos") or []) + (_media.get("videos") or []))
+        if not _items:
+            return []
+        _files = []
+        for _i, _it in enumerate(_items, start=1):
+            try:
+                _type = str((_it or {}).get("type") or "").lower()
+                _u = (_it or {}).get("url") or ""
+                if not _u:
+                    # video items sometimes carry variants instead of a direct url
+                    _vars = (_it or {}).get("variants") or []
+                    _mp4s = [v for v in _vars if isinstance(v, dict) and ".mp4" in str(v.get("url") or "")]
+                    if _mp4s:
+                        _mp4s.sort(key=lambda v: int(v.get("bitrate") or 0), reverse=True)
+                        _u = _mp4s[0].get("url") or ""
+                        _type = "video"
+                if not _u or ".m3u8" in _u.lower():
+                    continue
+                _is_vid = (_type == "video" or _type == "animated_gif" or ".mp4" in _u.split("?")[0].lower())
+                _ext = ".mp4" if _is_vid else ".jpg"
+                _files.append(_fetch_media_url(_u, os.path.join(folder, f"{_i:03d}"), cap_bytes, _ext))
+            except Exception:
+                continue
+        return _x_dedupe_files(_files)
+    except Exception:
+        return []
+
+
 def download_carousel(url, output_dir, cap_bytes, http_headers=None):
     """Return [paths] (post order) for a multi-item OR single-photo post, else [].
     No cookies. Every step writes one line to LAST_CAROUSEL_TRACE."""
@@ -4075,6 +4153,17 @@ def download_carousel(url, output_dir, cap_bytes, http_headers=None):
     os.makedirs(folder, exist_ok=True)
     files, ytdlp_failed, gallery_ran = [], False, False
     try:
+        # ---- 0) V97 X/Twitter FIRST - fxtwitter returns the FULL mixed set ----
+        # (video + photos, post order). yt-dlp sees it as a single video.
+        if "twitter.com" in low or "x.com" in low:
+            try:
+                _x97 = _x_via_fxtwitter(url, folder, cap_bytes)
+                if _x97:
+                    _trace(f"RESULT: OK via fxtwitter, {len(_x97)} item(s)")
+                    return _x97
+                _trace("fxtwitter: no media, falling through to yt-dlp")
+            except Exception as _e97:
+                _trace(f"fxtwitter error: {str(_e97)[:100]}")
         # ---- 0) V82 FB Comet FIRST (ported V74) - bypasses yt-dlp/gallery-dl for FB ----
         # yt-dlp says 'Unsupported URL' for /share/, gallery-dl exit=64. Comet reads the page's own
         # Relay store, so it works for /share/, /posts/, /photo.php, /reel/, fb.watch - no cookies for public posts.
@@ -4113,9 +4202,15 @@ def download_carousel(url, output_dir, cap_bytes, http_headers=None):
             _trace(f"yt-dlp: info={'none' if info is None else 'ok'}, entries={len(entries)}")
             vf = [f for f in (info or {}).get("formats") or [] if f.get("vcodec") not in (None, "none")]
             if info and not entries and vf:
-                _trace("yt-dlp: single video, not a carousel")
-                shutil.rmtree(folder, ignore_errors=True)
-                return []
+                if "twitter.com" in low or "x.com" in low:
+                    # V97: yt-dlp reports a mixed X tweet as a single video
+                    # (photos hidden). Do NOT bail - fall through so
+                    # gallery-dl below can fetch the full set.
+                    _trace("yt-dlp: single video, but X may hide photos - trying gallery-dl")
+                else:
+                    _trace("yt-dlp: single video, not a carousel")
+                    shutil.rmtree(folder, ignore_errors=True)
+                    return []
             if len(entries) >= 2:
                 opts = dict(base)
                 opts.update({
@@ -4141,7 +4236,8 @@ def download_carousel(url, output_dir, cap_bytes, http_headers=None):
         _trace(f"after yt-dlp: {len(files)} file(s)")
 
         # ---- 2) gallery-dl (45s limit, 1 retry): photo posts and slideshows ----
-        if len(files) < 2 and (ytdlp_failed or not files):
+        _x97_mixed = ("twitter.com" in low or "x.com" in low)
+        if len(files) < 2 and (ytdlp_failed or not files or _x97_mixed):
             try:
                 gallery_ran = True
                 r = subprocess.run(
@@ -5752,30 +5848,48 @@ async def send_music_results(bot, chat_id, user_id, query, offset, t):
     MUSIC_SEARCHING.pop(user_id, None)
 
 async def _music_download_song(bot, chat_id, user_id, video_id, t):
-    """Download one music song as audio, 1 credit, cached if available. Assumes credit check already done."""
-    url = f"https://www.youtube.com/watch?v={video_id}"
-    meta = None
+    """Download one music song as audio, 1 credit, cached if available. Assumes credit check already done.
+    V97: in-flight guard (a 2nd tap while downloading waits, no duplicate) +
+    1 silent retry (1st tap used to show nothing and the user had to tap
+    again - the retry hits the file cache and delivers the file)."""
+    _mkey = (user_id, video_id)
+    MUSIC_DOWNLOADING.add(_mkey)
     try:
-        # Use stored search result for title if we have it
-        for _uid, _d in list(MUSIC_RESULTS.items()):
-            if _uid == user_id:
-                for _r in _d.get("results", []):
-                    if _r.get("video_id") == video_id:
-                        meta = {"title": _r.get("title"), "poster": _r.get("channel"), "duration_sec": _r.get("duration_sec"), "views": _r.get("view_count"), "platform": "youtube", "est_size_mb": 0.0}
-                        break
-    except Exception: pass
-    if not meta:
-        try: meta = await asyncio.to_thread(get_social_metadata, url)
-        except Exception: meta = None
-    can_dl = await acquire_slot()
-    if can_dl:
-        try: await cached_download_and_send(bot, chat_id, user_id, url, "audio", t, 1, meta=meta)
-        finally: await release_slot()
-    else:
-        pos = download_queue.qsize()+1
-        await download_queue.put({'func': cached_download_and_send, 'args': (bot, chat_id, user_id, url, "audio", t), 'kwargs': {'credit_cost': 1, 'meta': meta}})
-        free_mb = shutil.disk_usage(".").free // (1024*1024)
-        await bot.send_message(chat_id=chat_id, text=t["server_busy"].format(active_downloads, MAX_CONCURRENT_SHORT, free_mb, pos), parse_mode="Markdown", reply_markup=get_main_keyboard(get_lang(user_id), user_id == ADMIN_ID))
+        url = f"https://www.youtube.com/watch?v={video_id}"
+        meta = None
+        try:
+            # Use stored search result for title if we have it
+            for _uid, _d in list(MUSIC_RESULTS.items()):
+                if _uid == user_id:
+                    for _r in _d.get("results", []):
+                        if _r.get("video_id") == video_id:
+                            meta = {"title": _r.get("title"), "poster": _r.get("channel"), "duration_sec": _r.get("duration_sec"), "views": _r.get("view_count"), "platform": "youtube", "est_size_mb": 0.0}
+                            break
+        except Exception: pass
+        if not meta:
+            try: meta = await asyncio.to_thread(get_social_metadata, url)
+            except Exception: meta = None
+        can_dl = await acquire_slot()
+        if can_dl:
+            try:
+                _ok = await cached_download_and_send(bot, chat_id, user_id, url, "audio", t, 1, meta=meta, quiet_first_fail=True)
+                if not _ok:
+                    # V97: one retry. The 1st attempt often downloaded to the
+                    # file cache but failed to send - the retry picks it up
+                    # instantly instead of making the user tap Download again.
+                    try: await asyncio.sleep(3)
+                    except Exception: pass
+                    _ok = await cached_download_and_send(bot, chat_id, user_id, url, "audio", t, 1, meta=meta)
+                return bool(_ok)
+            finally: await release_slot()
+        else:
+            pos = download_queue.qsize()+1
+            await download_queue.put({'func': cached_download_and_send, 'args': (bot, chat_id, user_id, url, "audio", t), 'kwargs': {'credit_cost': 1, 'meta': meta}})
+            free_mb = shutil.disk_usage(".").free // (1024*1024)
+            await bot.send_message(chat_id=chat_id, text=t["server_busy"].format(active_downloads, MAX_CONCURRENT_SHORT, free_mb, pos), parse_mode="Markdown", reply_markup=get_main_keyboard(get_lang(user_id), user_id == ADMIN_ID))
+            return True
+    finally:
+        MUSIC_DOWNLOADING.discard(_mkey)
 
 def _music_get_downloads_left(user_id):
     """Flask profile first (refilled balance), fallback to local tokens."""
@@ -6350,7 +6464,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V96"
+BOT_VERSION = "V97"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
@@ -6491,7 +6605,7 @@ def _audio_clean_filename(meta, ckey):
     except Exception:
         return None
 
-async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credit_cost=1, preferred_quality=None, meta=None):
+async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credit_cost=1, preferred_quality=None, meta=None, quiet_first_fail=False):
     cache = load_json_file(CACHE_FILE)
     ckey = await get_canonical_key(url, chat_id, bot)
     
@@ -6701,6 +6815,14 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
         except Exception:
             pass
         logger.error(f"DL {ckey}: {e}")
+        if quiet_first_fail:
+            # V97 music: first attempt failed, _music_download_song will retry
+            # once (which usually hits the file cache). Stay silent and drop
+            # the stale "fetching" status so the user does not see an error
+            # followed by the file arriving.
+            try: await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
+            except Exception: pass
+            return False
         if user_id == ADMIN_ID:
             trace_txt = ("\nTrace:\n" + "\n".join(LAST_CAROUSEL_TRACE)[:1200]) if LAST_CAROUSEL_TRACE else ""
             try:
@@ -6885,6 +7007,11 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     _kb2 = InlineKeyboardMarkup([[InlineKeyboardButton(f"🔓 Open Link & Watch Timer ⏰ 20s +{_rw}", url=_bridge)], [InlineKeyboardButton("📢 Join Public Channel 💜", url=PUBLIC_CHANNEL_URL)], [InlineKeyboardButton(f"💜 Check & Get Files ✅ +{_rw}", callback_data="verify_user")]])
                     await query.message.reply_text(t["limit_reached"] + ADSTERRA_USER_GUIDE, reply_markup=_kb2, parse_mode="Markdown")
                     return
+        # V97: already downloading this song? Don't stack a 2nd download -
+        # the 1st one will deliver it (with its 1 retry). Tap again = wait.
+        if (user_id, _vid) in MUSIC_DOWNLOADING:
+            await query.answer("Still downloading, please wait ⏳")
+            return
         try: await query.message.reply_text("📥 Downloading your song... MP3 192kbps")
         except Exception: pass
         try:
@@ -7374,6 +7501,22 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await context.bot.send_message(chat_id=chat_id, text=t["test_ad_completed"].format(reward), reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
             return
         await query.answer(t["sponsor_viewed"].format(reward), show_alert=True)
+        # V97: a music download that hit the ad wall (MUSIC_RETRY was set
+        # but never read) now resumes automatically - no 2nd tap needed.
+        _mvid97 = MUSIC_RETRY.get(user_id)
+        if _mvid97:
+            _left97 = await asyncio.to_thread(_music_get_downloads_left, user_id)
+            if _left97 > 0:
+                MUSIC_RETRY.pop(user_id, None)
+                try: await context.bot.send_message(chat_id=chat_id, text="✅ Credit added - downloading your song now...")
+                except Exception: pass
+                try: await _music_download_song(context.bot, chat_id, user_id, _mvid97, t)
+                except Exception as _e97:
+                    logger.warning(f"music resume after Monetag ad failed {_mvid97}: {_e97}")
+                    try: await context.bot.send_message(chat_id=chat_id, text="❌ Couldn't download the song. Tap Download again.", reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
+                    except Exception: pass
+                return
+            # Credit not synced yet - leave MUSIC_RETRY in place, fall through.
         paused = paused_batches.pop(user_id, None)
         if paused:
             asyncio.create_task(process_url_batch(context.bot, user_id, paused["chat_id"], paused["target_destination_id"], paused["urls"], paused["dl_type"], start_index=paused["next_index"]))
@@ -7467,6 +7610,22 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await query.answer(t["verified_added"])
         # FIX - claims: clear kind after successful claim so next single ad does not reuse stale batch kind
         AD_KIND_BY_USER.pop(user_id, None)
+        # V97: a music download that hit the ad wall (MUSIC_RETRY was set
+        # but never read) now resumes automatically - no 2nd tap needed.
+        _mvid97 = MUSIC_RETRY.get(user_id)
+        if _mvid97:
+            _left97 = await asyncio.to_thread(_music_get_downloads_left, user_id)
+            if _left97 > 0:
+                MUSIC_RETRY.pop(user_id, None)
+                try: await context.bot.send_message(chat_id=chat_id, text="✅ Credit added - downloading your song now...")
+                except Exception: pass
+                try: await _music_download_song(context.bot, chat_id, user_id, _mvid97, t)
+                except Exception as _e97:
+                    logger.warning(f"music resume after Adsterra ad failed {_mvid97}: {_e97}")
+                    try: await context.bot.send_message(chat_id=chat_id, text="❌ Couldn't download the song. Tap Download again.", reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
+                    except Exception: pass
+                return
+            # Credit not synced yet - leave MUSIC_RETRY in place, fall through.
         if user_id in paused_batches:
             keyboard = [[InlineKeyboardButton(f"▶️ Resume Batch +{reward}", callback_data="resume_batch")]]
             await query.message.reply_text(t["resume_prompt"], reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
