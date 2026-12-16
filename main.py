@@ -1,5 +1,5 @@
 # ============================================================
-# BOT V99 - FROM V98 + METADATA BACKFILL (download info -> caption/card) + MENU RETRY + DURATION/THUMB (V84 IG was yt-dlp -> gallery-dl -> Instaloader only; carousels failed. V85 adds V73 Polaris GraphQL FIRST: /api/graphql + /api/v1/media/info + /graphql/query, curl_cffi chrome + WARP + csrftoken/LSD, carousel_media in order. Instaloader stays as fallback. FB/TikTok/YouTube/Music untouched)
+# BOT V100 - FROM V99 + SELF-HEALING POLLING (restart loop: bot recovers when polling dies) (V84 IG was yt-dlp -> gallery-dl -> Instaloader only; carousels failed. V85 adds V73 Polaris GraphQL FIRST: /api/graphql + /api/v1/media/info + /graphql/query, curl_cffi chrome + WARP + csrftoken/LSD, carousel_media in order. Instaloader stays as fallback. FB/TikTok/YouTube/Music untouched)
 # STOP PATCHING V74/V75. This file is V35 exact, except for ONE isolated change:
 #  - YouTube ONLY: V51 method (web_embedded + WARP + impersonate), with DIRECT fallback if WARP fails.
 #  - TikTok: V35 exact. No WARP, no web_embedded, no impersonate, no extractor_args. TikTok was working in V35.
@@ -6540,7 +6540,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V99"
+BOT_VERSION = "V100"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
@@ -7832,14 +7832,12 @@ async def on_telegram_error(update, context):
             _conflict_warned["ts"] = now
             logger.error(f"TELEGRAM CONFLICT: duplicate instance polling: {err}")
             try:
-                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V95). Then restart this one.")
+                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow or stop responding - your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V100). This instance will keep auto-restarting polling until the duplicate is gone.")
             except Exception: pass
         return
     if err is not None: logger.error(f"Update error: {err}")
 
 def run_telegram_bot():
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
     async def start_bot():
         clean_downloads_startup()
         app = Application.builder().token(BOT_TOKEN).build()
@@ -7881,10 +7879,50 @@ def run_telegram_bot():
         asyncio.create_task(auto_backup_loop(app.bot))
         asyncio.create_task(queue_processor(app.bot))
         asyncio.create_task(state_sync_loop())
-        await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
-        print(f"Bot started! V25 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
-        await asyncio.Event().wait()
-    loop.run_until_complete(start_bot())
+        try:
+            await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+            print(f"Bot started! V25 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
+            await asyncio.Event().wait()
+        finally:
+            # V100: stop cleanly so a restart never leaves a zombie poller
+            # fighting the new one for the same token.
+            try: await app.updater.stop()
+            except Exception: pass
+            try: await app.stop()
+            except Exception: pass
+            try: await app.shutdown()
+            except Exception: pass
+    # V100 SELF-HEALING POLLING: before V100, if polling died for any
+    # reason (Conflict from a duplicate Render service, a crash, a
+    # network blip), this thread died while Flask kept Render thinking
+    # the process was alive - so the bot silently stopped responding to
+    # every button and never came back. Now it restarts polling on its
+    # own, with backoff, on a fresh loop each time.
+    _delay = 5
+    while True:
+        _t0 = time.time()
+        try:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            loop.run_until_complete(start_bot())
+        except Exception as _e:
+            logger.error(f"V100 polling died: {type(_e).__name__}: {_e} - restarting in {_delay}s")
+        try:
+            loop.close()
+        except Exception:
+            pass
+        # Ran fine for a while before dying -> restart fast next time.
+        # Died immediately (e.g. Conflict on startup) -> back off.
+        if time.time() - _t0 > 60:
+            _delay = 5
+        # Sleep the CURRENT delay (the one the log just promised), then
+        # double it for next time. Doubling before sleeping made the first
+        # retry wait 10s when the log said 5s.
+        try:
+            time.sleep(_delay)
+        except Exception:
+            pass
+        _delay = min(_delay * 2, 60)
 
 try:
     API_ID = int(os.getenv("API_ID", "0") or "0")
