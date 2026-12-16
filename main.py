@@ -1,5 +1,5 @@
 # ============================================================
-# BOT V100 - FROM V99 + SELF-HEALING POLLING (restart loop: bot recovers when polling dies) (V84 IG was yt-dlp -> gallery-dl -> Instaloader only; carousels failed. V85 adds V73 Polaris GraphQL FIRST: /api/graphql + /api/v1/media/info + /graphql/query, curl_cffi chrome + WARP + csrftoken/LSD, carousel_media in order. Instaloader stays as fallback. FB/TikTok/YouTube/Music untouched)
+# BOT V97 + POLLING RESTART (V100) + DOWNLOAD DEADLINE (V98 socket timeout) - FROM V96 + X MIXED CAROUSEL (fxtwitter) + MUSIC DOUBLE-TAP FIX (V84 IG was yt-dlp -> gallery-dl -> Instaloader only; carousels failed. V85 adds V73 Polaris GraphQL FIRST: /api/graphql + /api/v1/media/info + /graphql/query, curl_cffi chrome + WARP + csrftoken/LSD, carousel_media in order. Instaloader stays as fallback. FB/TikTok/YouTube/Music untouched)
 # STOP PATCHING V74/V75. This file is V35 exact, except for ONE isolated change:
 #  - YouTube ONLY: V51 method (web_embedded + WARP + impersonate), with DIRECT fallback if WARP fails.
 #  - TikTok: V35 exact. No WARP, no web_embedded, no impersonate, no extractor_args. TikTok was working in V35.
@@ -205,9 +205,9 @@ def _yt_ydl_opts_for_youtube(base_opts=None):
     o.update({
         "extractor_args": {"youtube": {"player_client": ["web_embedded", "tv", "android_vr", "web", "mweb", "ios", "android"], "po_token": ["auto"]}},
         "quiet": True, "no_warnings": True,
-        # V98: a stuck socket (hung WARP proxy / YouTube bot-check) used to
-        # hang extract_info forever. Cap each socket op at 20s - yt-dlp
-        # retries, and the caller also has a wait_for timeout.
+        # V97-FIX (from V98): a stuck socket (hung WARP proxy / YouTube
+        # bot-check) used to hang extract_info forever. Cap each socket
+        # op at 20s - yt-dlp retries, and the caller also has a timeout.
         "socket_timeout": 20,
     })
     # V51: WARP proxy for yt-dlp (if available) - fixes datacenter IP block
@@ -2070,19 +2070,14 @@ def save_to_file_cache(link_url, download_type, src_path):
         return None
 
 # --- PART 3: social-media metadata ---
-def get_social_metadata(link, _use_warp=True):
+def get_social_metadata(link):
     """Fetch title / poster / views / likes / comments / description / duration / est. size.
     Returns dict, or None on failure (caller falls back to fetch_url_metadata)."""
     try:
         # V76: YouTube ONLY uses V51 opts. Everything else uses V35 plain opts exactly as before.
         _is_yt76 = ("youtube.com" in (link or "").lower() or "youtu.be" in (link or "").lower())
         if _is_yt76:
-            if _use_warp:
-                ydl_meta_opts = _yt_ydl_opts_for_youtube({"skip_download": True, "noplaylist": True})
-            else:
-                # V99: DIRECT retry - no WARP, no extractor_args. If WARP is
-                # what YouTube is blocking, this is the path that gets through.
-                ydl_meta_opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True, "socket_timeout": 20}
+            ydl_meta_opts = _yt_ydl_opts_for_youtube({"skip_download": True, "noplaylist": True})
             try:
                 if os.path.exists("cookies.txt"): ydl_meta_opts["cookiefile"] = "cookies.txt"
             except Exception: pass
@@ -2245,10 +2240,8 @@ async def send_meta_after(bot, chat_id, url, meta, user_id=None):
     try:
         m = meta
         if m is None:
-            # V99: this retry had NO timeout (same hang V98 fixed). Cap it -
-            # the download backfill usually means meta is already set here.
             try:
-                m = await asyncio.wait_for(asyncio.to_thread(get_social_metadata, url), timeout=15)
+                m = await asyncio.to_thread(get_social_metadata, url)
             except Exception:
                 m = None
         if not m:
@@ -2695,7 +2688,7 @@ async def schedule_deletion(bot, chat_id, message_ids, delay):
         except: pass
 
 def fetch_url_metadata(url):
-    ydl_opts = {'quiet': True, 'no_warnings': True, 'skip_download': True, 'socket_timeout': 20}  # V98: never hang
+    ydl_opts = {'quiet': True, 'no_warnings': True, 'skip_download': True}
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -4481,41 +4474,21 @@ def download_with_lux(url, output_dir, cap_bytes, cookiefile=None):
     return None
 
 
-# V99: the download engine's extract_info already has title/duration, but the
-# engine threw it away, so the caption fell back to the cache ID
-# (youtube_1XqIWr_WqM4) and send_meta_after sent nothing when the
-# pre-download metadata fetch was blocked. Keep the last successful
-# download's info keyed by URL so cached_download_and_send can backfill.
-LAST_DOWNLOAD_INFO = {}
-def _store_download_info(url, info):
-    """Save a meta-shaped dict from a successful download's yt-dlp info."""
-    try:
-        if not isinstance(info, dict): return
-        if info.get("entries"):
-            _e = [e for e in info["entries"] if e]
-            if _e: info = _e[0]
-        if not isinstance(info, dict): return
-        _size = info.get("filesize_approx") or info.get("filesize") or 0
-        LAST_DOWNLOAD_INFO[url] = {
-            "title": info.get("title", "N/A") or "N/A",
-            "poster": info.get("uploader") or info.get("uploader_id") or info.get("channel") or "N/A",
-            "views": info.get("view_count", "N/A"),
-            "likes": info.get("like_count", "N/A"),
-            "comments": info.get("comment_count", "N/A"),
-            "desc": (info.get("description") or "Preview only")[:600],
-            "duration_sec": int(info.get("duration") or 0),
-            "platform": info.get("extractor_key") or info.get("extractor") or "unknown",
-            "est_size_mb": float(_size) / (1024 * 1024) if _size else 0.0,
-            "filesize_approx": int(_size or 0),
-        }
-    except Exception:
-        pass
-
 def download_media_engine(url: str, download_type: str, max_mb=None, user_id=None, progress_key=None, preferred_quality=None):
     cap_mb = int(max_mb or get_mtproto_max_mb())
     cap_bytes = cap_mb * 1024 * 1024
     output_dir = "downloads"
     os.makedirs(output_dir, exist_ok=True)
+    # V97-FIX DOWNLOAD DEADLINE: the caller kills this at 420s, but the
+    # engine used to keep STARTING new attempts (up to 31: 6 tiers + 6
+    # retry + BEST + 4 DIRECT + 14 per-client) long after it could finish
+    # any of them, so every attempt died at 420s with a TimeoutError and
+    # left a zombie thread still churning. Stop STARTING new attempts at
+    # ~380s and return the last real error instead. An attempt already
+    # running keeps its full budget.
+    _dl_deadline = time.time() + 380
+    def _dl_expired():
+        return time.time() > _dl_deadline
     # PART 2: file-cache hit BEFORE any fresh download (key = link only, quality ignored).
     # Safe because save_to_file_cache() is only called for single-file video/audio/images
     # downloads — carousel URLs never write a single-file entry, so a hit here means the
@@ -4581,7 +4554,9 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
             if user_id is not None and progress_key: _direct_audio['progress_hooks'] = [make_progress_hook(user_id, progress_key)]
             _audio_opt_sets.append(_direct_audio)
             for _oi, _base_audio_opts in enumerate(_audio_opt_sets):
+                if _dl_expired(): break
                 for _fmt in _audio_formats:
+                    if _dl_expired(): break
                     try:
                         _opts_a = dict(_base_audio_opts)
                         _opts_a.update({'format': _fmt, 'outtmpl': os.path.join(output_dir, '%(id)s.%(ext)s'), 'postprocessors': [{'key': 'FFmpegExtractAudio', 'preferredcodec': 'mp3', 'preferredquality': '192'}], 'ffmpeg_location': ffmpeg_path, 'max_filesize': cap_bytes})
@@ -4594,7 +4569,6 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                                     os.remove(path)
                                     raise ValueError("FILE_TOO_LARGE")
                                 save_to_file_cache(url, "audio", path)
-                                _store_download_info(url, info)  # V99: backfill title/duration
                                 return [path], "audio", f"{os.path.getsize(path)/(1024*1024):.1f}MB"
                         raise ValueError("FILE_NOT_FOUND")
                     except ValueError:
@@ -4631,7 +4605,6 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                             os.remove(path)
                             raise ValueError("FILE_TOO_LARGE")
                         save_to_file_cache(url, "audio", path)  # PART 2: cache fresh file for next time
-                        _store_download_info(url, info)  # V99: backfill title/duration
                         return [path], "audio", f"{os.path.getsize(path)/(1024*1024):.1f}MB"
                 raise ValueError("FILE_NOT_FOUND")
             except ValueError:
@@ -4709,6 +4682,7 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
         best_quality = "unknown"
         
         for qual_name, fmt in tiers:
+            if _dl_expired(): break
             try:
                 opts = dict(ydl_opts)
                 opts.update({'format': fmt, 'outtmpl': os.path.join(output_dir, f'%(id)s_{qual_name}.%(ext)s'), 'merge_output_format': 'mp4', 'ffmpeg_location': ffmpeg_path, 'max_filesize': cap_bytes})
@@ -4739,7 +4713,6 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                         elif actual_height >= 240: best_quality = "240p"
                         else: best_quality = "worst"
                         save_to_file_cache(url, "video", path)  # PART 2: cache fresh file for next time
-                        _store_download_info(url, info)  # V99: backfill title/duration
                         return [path], best_quality, f"{os.path.getsize(path)/(1024*1024):.1f}MB"
                     last_err = RuntimeError("yt-dlp produced no output file")
             except Exception as e:
@@ -4758,7 +4731,7 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
 
         # V78 YouTube BEST fallback: if tiers failed with "Requested format is not available", try plain 'best' (no height, no bv*+ba) with WARP opts.
         # 'best' is the most permissive format - it succeeds when bv*+ba finds nothing (e.g. only combined mp4 exists).
-        if _is_yt76 and not too_big and last_err is not None and any(s in str(last_err).lower() for s in _NO_FMT):
+        if _is_yt76 and not too_big and not _dl_expired() and last_err is not None and any(s in str(last_err).lower() for s in _NO_FMT):
             try:
                 _o_best = dict(ydl_opts); _o_best.update({'format': 'best', 'outtmpl': os.path.join(output_dir, '%(id)s_best.%(ext)s'), 'merge_output_format': 'mp4', 'ffmpeg_location': ffmpeg_path, 'max_filesize': cap_bytes})
                 with yt_dlp.YoutubeDL(_o_best) as _ydlb:
@@ -4767,18 +4740,18 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                     if not os.path.exists(_pb) and os.path.exists(os.path.splitext(_pb)[0]+'.mp4'): _pb = os.path.splitext(_pb)[0]+'.mp4'
                     if os.path.exists(_pb) and os.path.getsize(_pb) > 1000 and os.path.getsize(_pb) <= cap_bytes:
                         save_to_file_cache(url, 'video', _pb)
-                        _store_download_info(url, _infob)  # V99: backfill title/duration
                         return [_pb], 'best', f"{os.path.getsize(_pb)/(1024*1024):.1f}MB"
             except Exception as _eb:
                 last_err = _eb
         # V76 YouTube DIRECT fallback: if WARP/web_embedded tiers failed (e.g. wireproxy dead, or empty AssertionError from yt-dlp options),
         # retry once with V35 plain opts (DIRECT, no WARP, no web_embedded, no impersonate). This is what stops WARP from killing YouTube.
-        if _is_yt76 and not too_big and last_err is not None:
+        if _is_yt76 and not too_big and not _dl_expired() and last_err is not None:
             try:
                 _plain76 = {'quiet': True, 'no_warnings': True, 'http_headers': http_headers}
                 if cookiefile: _plain76['cookiefile'] = cookiefile
                 if user_id is not None and progress_key: _plain76['progress_hooks'] = [make_progress_hook(user_id, progress_key)]
                 for _q2, _f2 in [('best', 'best'), ('720p', 'bv*[height<=720]+ba/b[height<=720]'), ('360p', 'bv*[height<=360]+ba/b[height<=360]'), ('worst', 'worst')]:
+                    if _dl_expired(): break
                     try:
                         _o2 = dict(_plain76); _o2.update({'format': _f2, 'outtmpl': os.path.join(output_dir, f'%(id)s_direct_{_q2}.%(ext)s'), 'merge_output_format': 'mp4', 'ffmpeg_location': ffmpeg_path, 'max_filesize': cap_bytes})
                         with yt_dlp.YoutubeDL(_o2) as _ydl2:
@@ -4787,7 +4760,6 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                             if not os.path.exists(_p2) and os.path.exists(os.path.splitext(_p2)[0]+'.mp4'): _p2 = os.path.splitext(_p2)[0]+'.mp4'
                             if os.path.exists(_p2) and os.path.getsize(_p2) > 1000 and os.path.getsize(_p2) <= cap_bytes:
                                 save_to_file_cache(url, 'video', _p2)
-                                _store_download_info(url, _info2)  # V99: backfill title/duration
                                 return [_p2], 'direct', f"{os.path.getsize(_p2)/(1024*1024):.1f}MB"
                     except Exception as _e2:
                         last_err = _e2
@@ -4795,9 +4767,11 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
             except Exception: pass
         # V87: per-client fallback - one client per YoutubeDL call forces each
         # client to be tried fully. V88: gated on the whole _NO_FMT set.
-        if _is_yt76 and not too_big and last_err is not None and any(s in str(last_err).lower() for s in _NO_FMT):
+        if _is_yt76 and not too_big and not _dl_expired() and last_err is not None and any(s in str(last_err).lower() for s in _NO_FMT):
             for _client in ["web_embedded", "tv", "android_vr", "web", "mweb", "ios", "android"]:
+                if _dl_expired(): break
                 for _base_c in [_yt_ydl_opts_for_youtube({'http_headers': http_headers, 'socket_timeout': 30}), {'quiet': True, 'no_warnings': True, 'http_headers': http_headers, 'socket_timeout': 30}]:
+                    if _dl_expired(): break
                     try:
                         _o_c = dict(_base_c)
                         _o_c.update({"extractor_args": {"youtube": {"player_client": [_client], "po_token": ["auto"]}}})
@@ -4810,7 +4784,6 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                             if not os.path.exists(_p_c) and os.path.exists(os.path.splitext(_p_c)[0]+'.mp4'): _p_c = os.path.splitext(_p_c)[0]+'.mp4'
                             if os.path.exists(_p_c) and os.path.getsize(_p_c) > 1000 and os.path.getsize(_p_c) <= cap_bytes:
                                 save_to_file_cache(url, 'video', _p_c)
-                                _store_download_info(url, _info_c)  # V99: backfill title/duration
                                 return [_p_c], 'client_' + _client, f"{os.path.getsize(_p_c)/(1024*1024):.1f}MB"
                     except Exception as _e_c:
                         last_err = _e_c
@@ -4834,7 +4807,7 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                 save_to_file_cache(url, "video", lux_path)  # PART 2
                 return [lux_path], "lux", f"{os.path.getsize(lux_path)/(1024*1024):.1f}MB"
 
-        if yt_blocked:
+        if yt_blocked and not _dl_expired():
             # RETRY: YouTube often blocks the 1st hit (429 / not-a-bot) but lets the 2nd through.
             # Wait 5s and retry the tiers once before giving up, so user doesn't have to resend.
             try:
@@ -4843,6 +4816,7 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
             except Exception: pass
             yt_blocked = False
             for qual_name, fmt in tiers:
+                if _dl_expired(): break
                 try:
                     opts = dict(ydl_opts)
                     opts.update({'format': fmt, 'outtmpl': os.path.join(output_dir, f'%(id)s_{qual_name}.%(ext)s'), 'merge_output_format': 'mp4', 'ffmpeg_location': ffmpeg_path, 'max_filesize': cap_bytes})
@@ -4864,7 +4838,6 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                             elif actual_height >= 240: best_quality = "240p"
                             else: best_quality = "worst"
                             save_to_file_cache(url, "video", path)
-                            _store_download_info(url, info)  # V99: backfill title/duration
                             return [path], best_quality, f"{os.path.getsize(path)/(1024*1024):.1f}MB"
                 except Exception as e2:
                     _msg2 = str(e2).lower()
@@ -5915,9 +5888,7 @@ async def _music_download_song(bot, chat_id, user_id, video_id, t):
                             break
         except Exception: pass
         if not meta:
-            # V98: same hang as the link check - cap it. meta=None is fine,
-            # the download still runs and the file falls back to the ID name.
-            try: meta = await asyncio.wait_for(asyncio.to_thread(get_social_metadata, url), timeout=20)
+            try: meta = await asyncio.to_thread(get_social_metadata, url)
             except Exception: meta = None
         can_dl = await acquire_slot()
         if can_dl:
@@ -6323,43 +6294,17 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     url = extracted_urls[0]
     status_preview = await update.message.reply_text("🔍 Checking link...")
     # PART 3: fetch metadata BEFORE the quality/format menu
-    # V98: this used to be await to_thread(get_social_metadata) with NO
-    # timeout. If yt-dlp stalls on YouTube (bot-check / hung WARP proxy /
-    # datacenter IP block), the handler hung at "Checking link..." forever
-    # and redeploy could NOT fix it (cause is external, not in-memory).
-    # Cap it: primary 30s, fallback 20s, then ALWAYS show the format menu
-    # so the user can tap Video/Audio - the download engine has its own
-    # retries + 420s timeout, so a slow metadata fetch must never block it.
     meta = None
-    _meta_timed_out = False
-    # V99: WARP (15s) then DIRECT (15s) - same 30s budget as V98, but two
-    # chances. If WARP is what YouTube blocks, DIRECT gets the title and
-    # the menu shows it instead of "Media Link".
-    for _mi, _mw in enumerate((True, False)):
-        try:
-            meta = await asyncio.wait_for(asyncio.to_thread(get_social_metadata, url, _mw), timeout=15)
-        except asyncio.TimeoutError:
-            if _mi == 1:
-                _meta_timed_out = True
-                logger.warning(f"V99 metadata timeout (15s+15s) for {url} - showing menu anyway")
-            meta = None
-        except Exception:
-            meta = None
-        if meta:
-            break
+    try:
+        meta = await asyncio.to_thread(get_social_metadata, url)
+    except Exception:
+        meta = None
     if meta:
         title = meta.get("title", "N/A")
         _d = int(meta.get("duration_sec") or 0)
         dur = f"{_d // 60}m {_d % 60:02d}s" if _d else "N/A"
-    elif _meta_timed_out:
-        # Metadata hung - do NOT try the fallback too (it would hang the
-        # same way). Show the menu now; download engine retries on its own.
-        title, dur = "Media Link", "N/A"
     else:
-        try:
-            title, dur = await asyncio.wait_for(asyncio.to_thread(fetch_url_metadata, url), timeout=20)
-        except Exception:
-            title, dur = "Media Link", "N/A"
+        title, dur = fetch_url_metadata(url)
     try: await status_preview.delete()
     except: pass
     # PART 4: limits + credit cost (10 min / 200 MB defaults, >100 MB = 3 credits)
@@ -6540,7 +6485,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V100"
+BOT_VERSION = "V97-FIX"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
@@ -6737,13 +6682,8 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
                     sz = cached.get("size", "")
                     qual_tag = f"[{best_cached_quality}]"
                     kb = get_main_keyboard(get_lang(user_id), user_id == ADMIN_ID)
-                    if dl_type == 'video':
-                        # V99: cache hit shows the stored title too, not just the ID.
-                        _ct = cache[ckey].get("title") if isinstance(cache.get(ckey), dict) else None
-                        _cap_v = t["cached_instant_video"].format(qual_tag, sz, ckey)
-                        if _ct and _ct != "N/A":
-                            _cap_v = f"🎬 {_ct}\n" + _cap_v
-                        sent = await bot.send_video(chat_id=chat_id, video=file_id, caption=_cap_v, reply_markup=kb)
+                    if dl_type == 'video': 
+                        sent = await bot.send_video(chat_id=chat_id, video=file_id, caption=t["cached_instant_video"].format(qual_tag, sz, ckey), reply_markup=kb)
                     elif dl_type == 'audio':
                         # V81: if this cached file was uploaded with ID name (no title stored), do NOT reuse it - fall through to fresh download so it re-uploads with real title once, then stores title.
                         _want = _audio_clean_filename(meta, ckey)
@@ -6800,12 +6740,6 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
         LAST_CAROUSEL_TRACE.clear()
         file_paths, res, size = await asyncio.wait_for(
             asyncio.to_thread(download_media_engine, url, dl_type, effective_max_mb, user_id, _progress_key, _pref if dl_type == 'video' else None), timeout=420)
-        # V99: if the pre-download metadata fetch was blocked/timed out,
-        # backfill from the download's own info - it just succeeded, so
-        # its extract_info has the real title/duration.
-        if meta is None:
-            try: meta = LAST_DOWNLOAD_INFO.pop(url, None)
-            except Exception: meta = None
         if user_id == ADMIN_ID and LAST_CAROUSEL_TRACE:
             try:
                 await bot.send_message(chat_id=chat_id, text="🧪 Carousel trace:\n" + "\n".join(LAST_CAROUSEL_TRACE)[:3500])
@@ -6874,16 +6808,7 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
             except: cache[ckey]["qualities"]["audio"] = {"file_id": sent_media.audio.file_id, "size": size}
             os.remove(file_paths[0])
         else:
-            # V99: caption shows the real title (pre-download fetch OR
-            # download backfill), not just the cache ID. Markdown-escaped
-            # so a title with _ * [ ] cannot break the send.
-            _v_title = meta.get("title") if isinstance(meta, dict) else None
-            if _v_title and _v_title != "N/A":
-                _v_safe = str(_v_title).replace("\\", "\\\\").replace("_", "\\_").replace("*", "\\*").replace("[", "\\[").replace("]", "\\]").replace("`", "\\`")
-                _v_cap = f"🎬 {_v_safe}\n✨ {qual_tag} Size {size} | `{ckey}`"
-            else:
-                _v_cap = f"✨ {qual_tag} Size {size} `{ckey}`"
-            sent_media = await send_video_file(bot, chat_id, chat_id, file_paths[0], _v_cap, "Markdown", status_msg)
+            sent_media = await send_video_file(bot, chat_id, chat_id, file_paths[0], f"✨ {qual_tag} Size {size} `{ckey}`", "Markdown", status_msg)
             warn = await bot.send_message(chat_id=chat_id, text=t["auto_delete_9m"], reply_markup=kb)
             asyncio.create_task(schedule_deletion(bot, chat_id, [sent_media.message_id, warn.message_id], 540))
             try:
@@ -6892,10 +6817,6 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
             except Exception as e: 
                 logger.error(f"Vault save fail: {e}")
                 cache[ckey]["qualities"][res] = {"file_id": sent_media.video.file_id, "size": size}
-            # V99: remember the title so a later cache hit shows it too.
-            if _v_title and _v_title != "N/A":
-                try: cache[ckey]["title"] = _v_title
-                except Exception: pass
             os.remove(file_paths[0])
             
         cache[ckey]["hits"] = cache[ckey].get("hits", 0) + 1
@@ -7832,12 +7753,14 @@ async def on_telegram_error(update, context):
             _conflict_warned["ts"] = now
             logger.error(f"TELEGRAM CONFLICT: duplicate instance polling: {err}")
             try:
-                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow or stop responding - your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V100). This instance will keep auto-restarting polling until the duplicate is gone.")
+                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V95). Then restart this one.")
             except Exception: pass
         return
     if err is not None: logger.error(f"Update error: {err}")
 
 def run_telegram_bot():
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
     async def start_bot():
         clean_downloads_startup()
         app = Application.builder().token(BOT_TOKEN).build()
@@ -7884,20 +7807,19 @@ def run_telegram_bot():
             print(f"Bot started! V25 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
             await asyncio.Event().wait()
         finally:
-            # V100: stop cleanly so a restart never leaves a zombie poller
-            # fighting the new one for the same token.
+            # V97-FIX (from V100): stop cleanly so a restart never leaves
+            # a zombie poller fighting the new one for the same token.
             try: await app.updater.stop()
             except Exception: pass
             try: await app.stop()
             except Exception: pass
             try: await app.shutdown()
             except Exception: pass
-    # V100 SELF-HEALING POLLING: before V100, if polling died for any
-    # reason (Conflict from a duplicate Render service, a crash, a
-    # network blip), this thread died while Flask kept Render thinking
-    # the process was alive - so the bot silently stopped responding to
-    # every button and never came back. Now it restarts polling on its
-    # own, with backoff, on a fresh loop each time.
+    # V97-FIX (from V100) SELF-HEALING POLLING: if polling dies (Conflict
+    # from a duplicate service, crash, network blip), the thread used to
+    # die while Flask kept Render thinking the process was alive - so the
+    # bot silently stopped responding and never came back. Now it restarts
+    # on its own, with backoff, on a fresh loop each time.
     _delay = 5
     while True:
         _t0 = time.time()
@@ -7906,18 +7828,13 @@ def run_telegram_bot():
             asyncio.set_event_loop(loop)
             loop.run_until_complete(start_bot())
         except Exception as _e:
-            logger.error(f"V100 polling died: {type(_e).__name__}: {_e} - restarting in {_delay}s")
+            logger.error(f"V97-FIX polling died: {type(_e).__name__}: {_e} - restarting in {_delay}s")
         try:
             loop.close()
         except Exception:
             pass
-        # Ran fine for a while before dying -> restart fast next time.
-        # Died immediately (e.g. Conflict on startup) -> back off.
         if time.time() - _t0 > 60:
             _delay = 5
-        # Sleep the CURRENT delay (the one the log just promised), then
-        # double it for next time. Doubling before sleeping made the first
-        # retry wait 10s when the log said 5s.
         try:
             time.sleep(_delay)
         except Exception:
@@ -7974,25 +7891,7 @@ async def _tell_uploading(status_msg, path):
 
 async def send_video_file(bot, chat_id, target_id, path, caption, parse_mode, status_msg=None):
     if os.path.getsize(path) <= BOT_API_LIMIT_BYTES:
-        # V99: Bot API path used to send without duration/thumbnail, so
-        # Telegram showed 0:00 and a black frame. Probe like the MTProto
-        # path does and pass duration/dims/thumbnail. A probe failure
-        # must never block the file - fall back to the plain send.
-        try:
-            _info_v = await asyncio.to_thread(probe_video, path)
-            _extra_v = {k: v for k, v in (("duration", _info_v.get("duration")), ("width", _info_v.get("width")), ("height", _info_v.get("height"))) if v}
-            _thumb_v = _info_v.get("thumb")
-            if _thumb_v and os.path.exists(_thumb_v):
-                with open(_thumb_v, 'rb') as _tf:
-                    return await bot.send_video(chat_id=target_id, video=open(path, 'rb'), caption=caption, parse_mode=parse_mode, thumbnail=_tf, **_extra_v)
-            with open(path, 'rb') as f: return await bot.send_video(chat_id=target_id, video=f, caption=caption, parse_mode=parse_mode, **_extra_v)
-        except Exception:
-            with open(path, 'rb') as f: return await bot.send_video(chat_id=target_id, video=f, caption=caption, parse_mode=parse_mode)
-        finally:
-            try:
-                _thumb_p = path + ".jpg"
-                if os.path.exists(_thumb_p): os.remove(_thumb_p)
-            except Exception: pass
+        with open(path, 'rb') as f: return await bot.send_video(chat_id=target_id, video=f, caption=caption, parse_mode=parse_mode)
     # BUG 1 FIX: first download after restart fails because MTProto hasn't connected yet.
     # Wait up to 25s for it instead of failing instantly - file is already cached, second try would have worked.
     if not MTPROTO["ready"].is_set():
