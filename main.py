@@ -1,5 +1,5 @@
 # ============================================================
-# BOT V97 - FROM V96 + X MIXED CAROUSEL (fxtwitter) + MUSIC DOUBLE-TAP FIX (V84 IG was yt-dlp -> gallery-dl -> Instaloader only; carousels failed. V85 adds V73 Polaris GraphQL FIRST: /api/graphql + /api/v1/media/info + /graphql/query, curl_cffi chrome + WARP + csrftoken/LSD, carousel_media in order. Instaloader stays as fallback. FB/TikTok/YouTube/Music untouched)
+# BOT V98 - FROM V97 + CHECKING-LINK HANG FIX (metadata timeout, socket_timeout) (V84 IG was yt-dlp -> gallery-dl -> Instaloader only; carousels failed. V85 adds V73 Polaris GraphQL FIRST: /api/graphql + /api/v1/media/info + /graphql/query, curl_cffi chrome + WARP + csrftoken/LSD, carousel_media in order. Instaloader stays as fallback. FB/TikTok/YouTube/Music untouched)
 # STOP PATCHING V74/V75. This file is V35 exact, except for ONE isolated change:
 #  - YouTube ONLY: V51 method (web_embedded + WARP + impersonate), with DIRECT fallback if WARP fails.
 #  - TikTok: V35 exact. No WARP, no web_embedded, no impersonate, no extractor_args. TikTok was working in V35.
@@ -205,6 +205,10 @@ def _yt_ydl_opts_for_youtube(base_opts=None):
     o.update({
         "extractor_args": {"youtube": {"player_client": ["web_embedded", "tv", "android_vr", "web", "mweb", "ios", "android"], "po_token": ["auto"]}},
         "quiet": True, "no_warnings": True,
+        # V98: a stuck socket (hung WARP proxy / YouTube bot-check) used to
+        # hang extract_info forever. Cap each socket op at 20s - yt-dlp
+        # retries, and the caller also has a wait_for timeout.
+        "socket_timeout": 20,
     })
     # V51: WARP proxy for yt-dlp (if available) - fixes datacenter IP block
     try:
@@ -2684,7 +2688,7 @@ async def schedule_deletion(bot, chat_id, message_ids, delay):
         except: pass
 
 def fetch_url_metadata(url):
-    ydl_opts = {'quiet': True, 'no_warnings': True, 'skip_download': True}
+    ydl_opts = {'quiet': True, 'no_warnings': True, 'skip_download': True, 'socket_timeout': 20}  # V98: never hang
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -5867,7 +5871,9 @@ async def _music_download_song(bot, chat_id, user_id, video_id, t):
                             break
         except Exception: pass
         if not meta:
-            try: meta = await asyncio.to_thread(get_social_metadata, url)
+            # V98: same hang as the link check - cap it. meta=None is fine,
+            # the download still runs and the file falls back to the ID name.
+            try: meta = await asyncio.wait_for(asyncio.to_thread(get_social_metadata, url), timeout=20)
             except Exception: meta = None
         can_dl = await acquire_slot()
         if can_dl:
@@ -6273,17 +6279,36 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     url = extracted_urls[0]
     status_preview = await update.message.reply_text("🔍 Checking link...")
     # PART 3: fetch metadata BEFORE the quality/format menu
+    # V98: this used to be await to_thread(get_social_metadata) with NO
+    # timeout. If yt-dlp stalls on YouTube (bot-check / hung WARP proxy /
+    # datacenter IP block), the handler hung at "Checking link..." forever
+    # and redeploy could NOT fix it (cause is external, not in-memory).
+    # Cap it: primary 30s, fallback 20s, then ALWAYS show the format menu
+    # so the user can tap Video/Audio - the download engine has its own
+    # retries + 420s timeout, so a slow metadata fetch must never block it.
     meta = None
+    _meta_timed_out = False
     try:
-        meta = await asyncio.to_thread(get_social_metadata, url)
+        meta = await asyncio.wait_for(asyncio.to_thread(get_social_metadata, url), timeout=30)
+    except asyncio.TimeoutError:
+        _meta_timed_out = True
+        logger.warning(f"V98 metadata timeout (30s) for {url} - showing menu anyway")
+        meta = None
     except Exception:
         meta = None
     if meta:
         title = meta.get("title", "N/A")
         _d = int(meta.get("duration_sec") or 0)
         dur = f"{_d // 60}m {_d % 60:02d}s" if _d else "N/A"
+    elif _meta_timed_out:
+        # Metadata hung - do NOT try the fallback too (it would hang the
+        # same way). Show the menu now; download engine retries on its own.
+        title, dur = "Media Link", "N/A"
     else:
-        title, dur = fetch_url_metadata(url)
+        try:
+            title, dur = await asyncio.wait_for(asyncio.to_thread(fetch_url_metadata, url), timeout=20)
+        except Exception:
+            title, dur = "Media Link", "N/A"
     try: await status_preview.delete()
     except: pass
     # PART 4: limits + credit cost (10 min / 200 MB defaults, >100 MB = 3 credits)
@@ -6464,7 +6489,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V97"
+BOT_VERSION = "V98"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
