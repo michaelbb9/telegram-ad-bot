@@ -1,5 +1,5 @@
 # ============================================================
-# BOT V85 - FROM V84 + INSTAGRAM POLARIS CAROUSEL (V84 IG was yt-dlp -> gallery-dl -> Instaloader only; carousels failed. V85 adds V73 Polaris GraphQL FIRST: /api/graphql + /api/v1/media/info + /graphql/query, curl_cffi chrome + WARP + csrftoken/LSD, carousel_media in order. Instaloader stays as fallback. FB/TikTok/YouTube/Music untouched)
+# BOT V97 - FROM V96 + X MIXED CAROUSEL (fxtwitter) + MUSIC DOUBLE-TAP FIX (V84 IG was yt-dlp -> gallery-dl -> Instaloader only; carousels failed. V85 adds V73 Polaris GraphQL FIRST: /api/graphql + /api/v1/media/info + /graphql/query, curl_cffi chrome + WARP + csrftoken/LSD, carousel_media in order. Instaloader stays as fallback. FB/TikTok/YouTube/Music untouched)
 # STOP PATCHING V74/V75. This file is V35 exact, except for ONE isolated change:
 #  - YouTube ONLY: V51 method (web_embedded + WARP + impersonate), with DIRECT fallback if WARP fails.
 #  - TikTok: V35 exact. No WARP, no web_embedded, no impersonate, no extractor_args. TikTok was working in V35.
@@ -215,7 +215,6 @@ def _yt_ydl_opts_for_youtube(base_opts=None):
         pass
     return o
 
-BOT_VERSION = "V85-REWORK"
 BOT_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
 ADMIN_ID = 6248570946
 DETECTED_CHANNEL_ID = -1004347828512
@@ -272,6 +271,11 @@ RESTORE_BLOCKLIST = {"bot_settings.json", "bot_config.json"}
 # PART 7/8: credit cost of the pending single-link download (payload_key -> 1 or 3)
 PENDING_CREDIT_COST = {}
 PENDING_QUALITY_SELECT = {}
+# V86: all four pending dicts MUST exist BEFORE _load_pending_file() runs, or the
+# startup restore of pending_single.json dies with NameError (swallowed by its
+# except) and every pending link/quality button "forgets" after a restart.
+PENDING_META = {}
+pending_single_links = {}
 PENDING_FILE = "pending_single.json"
 def _load_pending_file():
     try:
@@ -289,7 +293,6 @@ def _save_pending_file():
     except Exception:
         pass
 _load_pending_file()
-PENDING_META = {}
 PREF_QUALITY = {}
 
 
@@ -298,19 +301,24 @@ BACKUP_FILES = [
     CHANNELS_FILE, LANG_FILE, CONFIG_FILE, ACTIVITY_FILE, CACHE_FILE,
     UPLOADS_FILE, UPLOAD_LIMITS_FILE, DRIP_FILE, FLOOD_FILE, BANNED_FILE,
     FILE_LINKS_FILE, FILE_LINK_STATE_FILE, "arcade_backup.json",
+    "flask_tokens_backup.json",
     BOT_SETTINGS_FILE,
+    # V96: linking/support/drip_states were NOT here, so the startup warm-up
+    # never healed them. They are loaded on EVERY text message (menu buttons
+    # are reply-keyboard text), so a missing one hit Flask on every press.
+    LINKING_STATE_FILE, SUPPORT_STATES_FILE, DRIP_STATE_FILE,
 ]
 
 active_batch_sessions = {}
 pending_batch_payloads = {}
 paused_batches = {}
-pending_single_links = {}
 # FIX - batch Adsterra: track kind so pause/out claim gives +1 Batch (not +1 Downloads)
 AD_KIND_BY_USER = {}
 # V79 MUSIC SEARCH (V36-V40, alone): waiting flag, last results, retry after ad
 MUSIC_WAITING = {}
 MUSIC_RESULTS = {}
 MUSIC_RETRY = {}
+MUSIC_DOWNLOADING = set()  # V97: (user_id, video_id) currently downloading - 2nd tap waits, no duplicate
 MUSIC_SEARCHING = {}  # V40 fix: was used but never defined -> NameError killed button
 
 MAX_CONCURRENT_SHORT = 3
@@ -1632,11 +1640,45 @@ def receive_arcade_backup():
     return jsonify({"ok": False, "error": "No data"}), 400
 
 def load_json_file(filename):
+    # V94: a local file that parses is authoritative EVEN IF EMPTY ({} / []).
+    # The old `if _local:` treated a legit empty state (no banned users, no
+    # linking in progress, no support tickets, no file-link in progress) as
+    # "missing" and hit Flask on EVERY load. A button press loads 6-8 such
+    # files in the preamble, so every press paid several Flask round-trips
+    # (200ms-8s each). That is why every menu button felt sluggish.
+    # The sync loop still heals a stale-empty local file from Flask (it
+    # pulls when local is empty and remote has data), so nothing is lost.
     if os.path.exists(filename):
         try:
             with open(filename, "r") as f:
                 return json.load(f)
-        except:
+        except Exception:
+            pass
+    # V90: local file missing / corrupt (e.g. Render disk wiped on restart).
+    # Fall back to the Flask state store on PythonAnywhere, whose disk
+    # persists. This is what makes a restore survive a restart.
+    if filename not in RESTORE_BLOCKLIST and filename != "flask_tokens_backup.json":
+        # V96: V35 returned {} instantly for a missing file. V90-V95 hit Flask
+        # on EVERY load of a missing file. If Flask already said "no data",
+        # stop asking - return {} at V35 speed until the file is saved again.
+        if filename not in _flask_empty_files:
+            _remote = _flask_state_get(filename)
+            if _remote:
+                try:
+                    with open(filename, "w") as f:
+                        json.dump(_remote, f)
+                except Exception as e:
+                    logger.error(f"Flask state restore write {filename}: {e}")
+                return _remote
+            if time.time() >= _flask_state_down_until:
+                # Flask answered cleanly "no data" (not an error - the breaker
+                # would be set if it errored). Remember it, stop asking.
+                _flask_empty_files.add(filename)
+    if os.path.exists(filename):
+        try:
+            with open(filename, "r") as f:
+                return json.load(f)
+        except Exception:
             pass
     return {}
 
@@ -1646,6 +1688,119 @@ def save_json_file(filename, data):
             json.dump(data, f)
     except Exception as e:
         logger.error(f"Save {filename}: {e}")
+        return
+    # V96: file now exists locally (and the sync loop will push it to Flask),
+    # so a cached "Flask has no data" answer is stale.
+    _flask_empty_files.discard(filename)
+    # V90: mark for sync to Flask (durable). Blocklisted settings are never
+    # synced; tokens already have their own Flask endpoint.
+    if filename.endswith(".json") and filename not in RESTORE_BLOCKLIST and filename != "flask_tokens_backup.json":
+        _mark_state_dirty(filename)
+
+# --- V90: Flask state store (PythonAnywhere) - the durable copy of bot state ---
+_state_dirty = set()
+_state_dirty_lock = threading.Lock()
+_flask_state_down_until = 0.0
+# V96: files Flask cleanly answered "no data" for (200-empty / 403 / 404).
+# load_json_file skips Flask for these until they are saved again. A Flask
+# ERROR (timeout / 500) does NOT populate this - the breaker covers that.
+_flask_empty_files = set()
+
+def _mark_state_dirty(filename):
+    try:
+        with _state_dirty_lock:
+            _state_dirty.add(filename)
+    except Exception:
+        pass
+
+def _flask_state_get(filename):
+    """GET one state file from Flask. Returns dict/list, or None."""
+    global _flask_state_down_until
+    try:
+        if time.time() < _flask_state_down_until:
+            return None
+        r = requests.get(f"{WEB_BASE_URL}/get_state", params={"file": filename}, headers=API_HEADERS, timeout=8)
+        if r.status_code == 200:
+            data = r.json()
+            if isinstance(data, (dict, list)) and data:
+                return data
+            return None
+        if r.status_code in (403, 404):
+            return None
+        # V96: any other status (e.g. 500) is a Flask error, not "no data".
+        # Trip the breaker so load_json_file never caches it as empty.
+        _flask_state_down_until = time.time() + 60
+    except Exception as e:
+        logger.error(f"Flask state GET {filename}: {e}")
+        _flask_state_down_until = time.time() + 60
+    return None
+
+def _flask_state_post(filename, data):
+    """POST one state file to Flask. Returns True on success."""
+    global _flask_state_down_until
+    try:
+        if time.time() < _flask_state_down_until:
+            return False
+        r = requests.post(f"{WEB_BASE_URL}/save_state", json={"file": filename, "data": data}, headers=API_HEADERS, timeout=10)
+        if r.status_code == 200:
+            return True
+        logger.error(f"Flask state POST {filename}: HTTP {r.status_code}")
+    except Exception as e:
+        logger.error(f"Flask state POST {filename}: {e}")
+        _flask_state_down_until = time.time() + 60
+    return False
+
+async def state_sync_loop():
+    """V90: every 30s, push dirty state files to Flask; pull Flask's copy when
+    local is empty. Non-empty wins on both sides, so a stray empty write can
+    never wipe the durable copy, and a wiped disk heals from Flask.
+    Also warms every state file from Flask once at startup (cold start).
+    V93: the Flask GET/POST run in a thread - the old sync requests blocked the
+    event loop for up to 8-10s per file, so EVERY menu button felt sluggish."""
+    try:
+        _warm = [f for f in BACKUP_FILES if f not in RESTORE_BLOCKLIST and f != "flask_tokens_backup.json"] + [PENDING_FILE]
+        for _fname in _warm:
+            # V96: the old sync load_json_file blocked the loop for up to 8s
+            # per missing file at startup, before polling even started.
+            try: await asyncio.to_thread(load_json_file, _fname)
+            except Exception: pass
+    except Exception as e:
+        logger.error(f"V90 state warm-up: {e}")
+    while True:
+        await asyncio.sleep(30)
+        try:
+            with _state_dirty_lock:
+                todo = sorted(_state_dirty)
+                _state_dirty.clear()
+            if not todo:
+                # V94: keep PythonAnywhere warm. With no dirty files the loop
+                # made NO request, so Flask could sleep - then the first
+                # user-triggered Flask call (Stats / download) paid the
+                # whole wake-up (up to the 5s timeout). One cheap GET
+                # every 30s keeps the worker alive. Result ignored.
+                try: await asyncio.to_thread(_flask_state_get, CONFIG_FILE)
+                except Exception: pass
+            for fname in todo:
+                try:
+                    try:
+                        with open(fname, "r") as f: local = json.load(f)
+                    except Exception:
+                        local = None
+                    remote = await asyncio.to_thread(_flask_state_get, fname)
+                    if not local and remote:
+                        try:
+                            with open(fname, "w") as f: json.dump(remote, f)
+                        except Exception as e:
+                            logger.error(f"V90 state pull {fname}: {e}")
+                        continue
+                    if local and local != remote:
+                        if not await asyncio.to_thread(_flask_state_post, fname, local):
+                            _mark_state_dirty(fname)
+                except Exception as e:
+                    logger.error(f"V90 state sync {fname}: {e}")
+                    _mark_state_dirty(fname)
+        except Exception as e:
+            logger.error(f"V90 state sync loop: {e}")
 
 # =====================================================================
 # 10-PART UPDATE — shared helpers (Parts 1,2,3,4,5,10)
@@ -2161,7 +2316,7 @@ async def get_canonical_key(url: str, chat_id=None, bot=None):
         await send_debug("🔄 Resolving short link...")
         try:
             headers = {'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15'}
-            response = requests.get(url, headers=headers, allow_redirects=True, timeout=15)
+            response = await asyncio.to_thread(requests.get, url, headers=headers, allow_redirects=True, timeout=15)
             resolved_url = response.url
             if resolved_url != original_url and "google.com/sorry" not in resolved_url:
                 url = resolved_url
@@ -2194,6 +2349,88 @@ async def get_canonical_key(url: str, chat_id=None, bot=None):
     clean = url.split('?')[0].split('&')[0].lower().strip('/').replace('https://','').replace('http://','')
     h = hashlib.md5(clean.encode()).hexdigest()[:12]
     return f"url_{h}"
+
+async def restore_all_backups(bot):
+    """V89: restore EVERY backup file from the private channel at startup - but
+    ONLY files that are missing/empty locally. Render's disk is ephemeral: every
+    restart / redeploy / spin-down wipes it. Before V89, startup restored ONLY
+    arcade_backup.json, so a restart silently reverted download_cache,
+    user_activity, flood_control, languages, channels, etc. back to empty -
+    exactly the "restore keeps reverting" symptom. The channel holds the last
+    auto-backup (<=6h old), so a cold start recovers from there. A local file
+    that already has data is NEVER overwritten (no regression to an older
+    channel copy). Config/settings files are never restored (safe restore).
+    Flask tokens: restored only if Flask currently holds zero tokens."""
+    try:
+        logger.info("V89 startup restore: checking local state vs channel backups...")
+        # --- fetch the channel's newest copy of each backup file, once ---
+        newest = {}
+        try:
+            r = requests.get(f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates", timeout=10)
+            if r.status_code == 200 and r.json().get("ok"):
+                for update in reversed(r.json().get("result", [])):
+                    cp = update.get("channel_post") or {}
+                    doc = cp.get("document") or {}
+                    fname = doc.get("file_name")
+                    if fname in BACKUP_FILES and fname not in newest:
+                        newest[fname] = doc.get("file_id")
+        except Exception as e:
+            logger.error(f"V89 startup restore: getUpdates failed: {e}")
+            return
+        if not newest:
+            logger.info("V89 startup restore: no backup files found in channel.")
+            return
+        def _download(file_id):
+            try:
+                rf = requests.get(f"https://api.telegram.org/bot{BOT_TOKEN}/getFile?file_id={file_id}", timeout=10)
+                if rf.status_code != 200: return None
+                fpath = rf.json()["result"]["file_path"]
+                rd = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{fpath}", timeout=20)
+                return rd.content if rd.status_code == 200 else None
+            except Exception:
+                return None
+        def _local_is_empty(fname):
+            # missing, zero-byte, unparseable, or parses to an empty dict/list
+            try:
+                if not os.path.exists(fname) or os.path.getsize(fname) == 0: return True
+                with open(fname, "r") as f: data = json.load(f)
+                return not data
+            except Exception:
+                return True
+        restored = []
+        for fname in BACKUP_FILES:
+            if fname in RESTORE_BLOCKLIST: continue
+            if fname == "flask_tokens_backup.json": continue  # tokens live in Flask, handled below
+            if fname not in newest: continue
+            if not _local_is_empty(fname): continue
+            content = _download(newest[fname])
+            if not content: continue
+            try: data = json.loads(content.decode("utf-8", errors="ignore"))
+            except Exception: continue
+            if not data: continue
+            try:
+                with open(fname, "w") as f: json.dump(data, f)
+                restored.append(f"{fname} ({len(data)} entries)")
+            except Exception as e:
+                logger.error(f"V89 startup restore: write {fname} failed: {e}")
+        # --- Flask tokens: only if Flask currently holds nothing ---
+        if "flask_tokens_backup.json" in newest:
+            try:
+                cur = load_tokens()
+                if not cur:
+                    content = _download(newest["flask_tokens_backup.json"])
+                    if content:
+                        data = json.loads(content.decode("utf-8", errors="ignore"))
+                        if isinstance(data, dict) and data and save_tokens(data):
+                            restored.append(f"flask_tokens_backup.json ({len(data)} tokens -> Flask)")
+            except Exception as e:
+                logger.error(f"V89 startup restore: Flask tokens failed: {e}")
+        if restored:
+            logger.info("V89 startup restore: restored " + "; ".join(restored))
+        else:
+            logger.info("V89 startup restore: local state already present, nothing to restore.")
+    except Exception as e:
+        logger.error(f"V89 startup restore error: {e}")
 
 async def restore_arcade_backup(bot):
     """Downloads the latest arcade_backup.json from the private channel to the server disk."""
@@ -2232,7 +2469,7 @@ async def backup_to_channel(bot):
         # FETCH THE ARCADE BACKUP FROM PYTHONANYWHERE
         try:
             logger.info("Fetching arcade backup from PythonAnywhere...")
-            r = requests.get(f"{WEB_BASE_URL}/api/arcade/get-backup", headers=API_HEADERS, timeout=10)
+            r = await asyncio.to_thread(requests.get, f"{WEB_BASE_URL}/api/arcade/get-backup", headers=API_HEADERS, timeout=10)
             if r.status_code == 200:
                 data = r.json()
                 if data.get("ok"):
@@ -2243,6 +2480,20 @@ async def backup_to_channel(bot):
                 logger.error(f"Failed to fetch arcade backup: HTTP {r.status_code}")
         except Exception as e:
             logger.error(f"Error fetching arcade backup: {e}")
+
+        # V86: FETCH THE FLASK TOKENS (stats/credits) - they live in Flask, not in bot
+        # files. Without this snapshot, restoring backups can never bring My Stats back.
+        try:
+            logger.info("Fetching tokens backup from PythonAnywhere...")
+            _rt = await asyncio.to_thread(requests.get, f"{WEB_BASE_URL}/get_tokens", headers=API_HEADERS, timeout=10)
+            if _rt.status_code == 200 and isinstance(_rt.json(), dict):
+                with open("flask_tokens_backup.json", "w") as f:
+                    json.dump(_rt.json(), f)
+                logger.info("Successfully fetched flask_tokens_backup.json from PythonAnywhere")
+            else:
+                logger.error(f"Failed to fetch tokens backup: HTTP {_rt.status_code}")
+        except Exception as e:
+            logger.error(f"Error fetching tokens backup: {e}")
 
         cap = f"📦 AUTO-BACKUP {ts}\nFree: {free_mb}MB | Active: {active_downloads} | Queue: {download_queue.qsize()} | Vault: {VIDEO_VAULT_ID}"
         first = True
@@ -2356,8 +2607,16 @@ def get_user_profile_from_flask(user_id):
     return None
 
 def save_tokens(tokens):
-    try: requests.post(f"{WEB_BASE_URL}/save_tokens", json=tokens, headers=API_HEADERS, timeout=5)
-    except Exception as e: logger.error(f"Save tokens: {e}")
+    # V89: was fire-and-forget - Flask could reject the POST and the restore
+    # still reported success. Return the real result so callers can tell.
+    try:
+        _r = requests.post(f"{WEB_BASE_URL}/save_tokens", json=tokens, headers=API_HEADERS, timeout=5)
+        if _r.status_code == 200: return True
+        logger.error(f"Save tokens: Flask HTTP {_r.status_code}: {str(_r.text)[:200]}")
+        return False
+    except Exception as e:
+        logger.error(f"Save tokens: {e}")
+        return False
 
 def adsgram_start(user_id, kind="wall", msg_start=0, msg_end=0):
     try:
@@ -2390,7 +2649,7 @@ def adsgram_keyboard(user_id, kind="wall", msg_start=0, msg_end=0, extra_rows=No
 async def report_vault_delivery(user_id, msg_start, msg_end, delivered_message_ids):
     if not delivered_message_ids: return
     try:
-        response = requests.post(f"{WEB_BASE_URL}/api/item-delivered", json={"user_id": int(user_id), "msg_start": int(msg_start), "msg_end": int(msg_end), "delivered_message_ids": [int(x) for x in delivered_message_ids], "event_id": uuid.uuid4().hex}, headers=API_HEADERS, timeout=8)
+        response = await asyncio.to_thread(requests.post, f"{WEB_BASE_URL}/api/item-delivered", json={"user_id": int(user_id), "msg_start": int(msg_start), "msg_end": int(msg_end), "delivered_message_ids": [int(x) for x in delivered_message_ids], "event_id": uuid.uuid4().hex}, headers=API_HEADERS, timeout=8)
         if response.status_code != 200: logger.warning("Vault analytics rejected delivery: %s %s", response.status_code, response.text[:200])
     except Exception as e: logger.warning("Vault analytics report failed: %s", e)
 
@@ -3028,8 +3287,64 @@ def _fb_is_junk_url(url):
     except Exception:
         return False
 
+def _fb_is_video_url(url):
+    """V91: is this FB CDN URL a video? .mp4 in the path, or a video.* fbcdn host
+    (FB video URLs sometimes carry no .mp4 extension). Images come from scontent
+    hosts, never video.* hosts, so the host check is safe."""
+    try:
+        _low = (url or "").lower()
+        if ".mp4" in _low.split("?")[0]:
+            return True
+        _host = _low.split("://", 1)[-1].split("/", 1)[0]
+        return _host.split(".")[0].startswith("video")
+    except Exception:
+        return False
+
+def _fb_is_video_link(url):
+    """V92: is this FB link a video (reel/watch/videos), not a photo post?
+    Share links (/share/p|v|r/) are ambiguous, so resolve them first (cached 10 min)
+    to the canonical URL, whose shape tells us: /reel/, /watch, /videos/, /video.php.
+    Non-FB links are never FB videos."""
+    try:
+        _low = (url or "").lower()
+        if "facebook.com" not in _low and "fb.watch" not in _low and "fb.gg" not in _low:
+            return False
+        _canon = url
+        if "/share/" in _low or "fb.watch" in _low or "fb.gg" in _low:
+            try:
+                _canon = _resolve_share_link(url)
+            except Exception:
+                _canon = url
+        _c = (_canon or "").lower()
+        return ("/reel/" in _c or "/share/r/" in _c or "/share/v/" in _c
+                or "/watch" in _c or "fb.watch" in _c or "/videos/" in _c
+                or "/video.php" in _c)
+    except Exception:
+        return False
+
+def _fb_stale_poster_cache(entry, url, dl_type):
+    """V92: cached carousel that is photo-only for a FB video link = stale poster
+    from the old bug (video failed, poster got cached as the result). Never serve it
+    as a video - fall through to a fresh download, which overwrites the entry."""
+    try:
+        if dl_type != "video":
+            return False
+        if not _fb_is_video_link(url):
+            return False
+        _items = (entry or {}).get("items") or []
+        if not _items:
+            return False
+        return not any((it or {}).get("kind") == "video" for it in _items)
+    except Exception:
+        return False
+
 def _fb_best_per_photo(urls):
-    """Group candidates by photo ID (or normalized base path), keep the clearest URL per photo."""
+    """Group candidates by photo ID (or normalized base path), keep the clearest URL per photo.
+    V91: a video beats its own poster frame. The video and its poster share the same
+    numeric ID, and the poster used to win on size score (_o. original bonus), so FB
+    reels delivered a still frame instead of the video. Within one ID group, video
+    always wins; images still compete on size score among themselves, so photo
+    posts are unchanged."""
     try:
         _groups = {}
         _order = []
@@ -3041,8 +3356,14 @@ def _fb_best_per_photo(urls):
             if _key not in _groups:
                 _groups[_key] = _u
                 _order.append(_key)
-            elif _fb_url_size_score(_u) > _fb_url_size_score(_groups[_key]):
-                _groups[_key] = _u
+            else:
+                _cur = _groups[_key]
+                _new_video = _fb_is_video_url(_u)
+                _cur_video = _fb_is_video_url(_cur)
+                if _new_video and not _cur_video:
+                    _groups[_key] = _u
+                elif _new_video == _cur_video and _fb_url_size_score(_u) > _fb_url_size_score(_cur):
+                    _groups[_key] = _u
         return [_groups[_k] for _k in _order]
     except Exception:
         return list(urls or [])
@@ -3098,7 +3419,7 @@ def _fb_filter_to_anchor(candidates, anchor_urls, og_video, og_image):
         except Exception:
             pass
         if og_video:
-            _vids = [u for u in (candidates or []) if ".mp4" in u.split("?")[0].lower()]
+            _vids = [u for u in (candidates or []) if _fb_is_video_url(u)]
             _matched = [u for u in _vids if (_fb_photo_ids(u) & _anchor_ids)]
             if _matched:
                 return _fb_best_per_photo(_matched)
@@ -3734,6 +4055,83 @@ def download_youtube_post(url, output_dir, cap_bytes):
     return []
 
 
+
+# ============================================================
+# V97 X / TWITTER MIXED CAROUSEL - fxtwitter FIRST.
+# A tweet can hold 1 video + up to 3 photos (like the screenshots
+# in the user's report). yt-dlp reports such a tweet as a SINGLE
+# video (photos hidden), so download_carousel used to return []
+# and the caller fell back to ONE file (the poster / one image).
+# fxtwitter's free API returns ALL media of a public tweet in
+# post order, no auth, so it is tried FIRST for X only.
+# If it fails (API down, deleted/private tweet), fall through
+# to the existing yt-dlp -> gallery-dl chain. Nothing else changes.
+# ============================================================
+def _x_dedupe_files(paths):
+    """V97: drop exact-duplicate files (same size + same md5). Unlike the FB
+    dedupe, do NOT drop near-duplicates - X carousel screenshots of comment
+    threads look alike but are all different content the user wants."""
+    _kept, _seen = [], set()
+    for _p in paths or []:
+        try:
+            if not _p or not os.path.exists(_p):
+                continue
+            _key = (os.path.getsize(_p), hashlib.md5(open(_p, "rb").read()).hexdigest())
+            if _key in _seen:
+                try: os.remove(_p)
+                except Exception: pass
+                continue
+            _seen.add(_key)
+            _kept.append(_p)
+        except Exception:
+            continue
+    return _kept
+
+
+def _x_via_fxtwitter(url, folder, cap_bytes):
+    """V97: return [paths] in post order for an X/Twitter status, else []."""
+    try:
+        _m = re.search(r"/(?:status|statuses)/(\d+)", url or "")
+        if not _m:
+            return []
+        _sid = _m.group(1)
+        _r = requests.get(f"https://api.fxtwitter.com/status/{_sid}",
+                          headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+        if _r.status_code != 200:
+            return []
+        _j = _r.json() or {}
+        _tweet = _j.get("tweet") or {}
+        _media = _tweet.get("media") or {}
+        # media.all is post order (video + photos mixed). Fall back to
+        # photos + videos if `all` is missing (order lost, but all items kept).
+        _items = _media.get("all") or ((_media.get("photos") or []) + (_media.get("videos") or []))
+        if not _items:
+            return []
+        _files = []
+        for _i, _it in enumerate(_items, start=1):
+            try:
+                _type = str((_it or {}).get("type") or "").lower()
+                _u = (_it or {}).get("url") or ""
+                if not _u:
+                    # video items sometimes carry variants instead of a direct url
+                    _vars = (_it or {}).get("variants") or []
+                    _mp4s = [v for v in _vars if isinstance(v, dict) and ".mp4" in str(v.get("url") or "")]
+                    if _mp4s:
+                        _mp4s.sort(key=lambda v: int(v.get("bitrate") or 0), reverse=True)
+                        _u = _mp4s[0].get("url") or ""
+                        _type = "video"
+                if not _u or ".m3u8" in _u.lower():
+                    continue
+                _is_vid = (_type == "video" or _type == "animated_gif" or ".mp4" in _u.split("?")[0].lower())
+                _ext = ".mp4" if _is_vid else ".jpg"
+                _files.append(_fetch_media_url(_u, os.path.join(folder, f"{_i:03d}"), cap_bytes, _ext))
+            except Exception:
+                continue
+        return _x_dedupe_files(_files)
+    except Exception:
+        return []
+
+
 def download_carousel(url, output_dir, cap_bytes, http_headers=None):
     """Return [paths] (post order) for a multi-item OR single-photo post, else [].
     No cookies. Every step writes one line to LAST_CAROUSEL_TRACE."""
@@ -3755,6 +4153,17 @@ def download_carousel(url, output_dir, cap_bytes, http_headers=None):
     os.makedirs(folder, exist_ok=True)
     files, ytdlp_failed, gallery_ran = [], False, False
     try:
+        # ---- 0) V97 X/Twitter FIRST - fxtwitter returns the FULL mixed set ----
+        # (video + photos, post order). yt-dlp sees it as a single video.
+        if "twitter.com" in low or "x.com" in low:
+            try:
+                _x97 = _x_via_fxtwitter(url, folder, cap_bytes)
+                if _x97:
+                    _trace(f"RESULT: OK via fxtwitter, {len(_x97)} item(s)")
+                    return _x97
+                _trace("fxtwitter: no media, falling through to yt-dlp")
+            except Exception as _e97:
+                _trace(f"fxtwitter error: {str(_e97)[:100]}")
         # ---- 0) V82 FB Comet FIRST (ported V74) - bypasses yt-dlp/gallery-dl for FB ----
         # yt-dlp says 'Unsupported URL' for /share/, gallery-dl exit=64. Comet reads the page's own
         # Relay store, so it works for /share/, /posts/, /photo.php, /reel/, fb.watch - no cookies for public posts.
@@ -3766,13 +4175,20 @@ def download_carousel(url, output_dir, cap_bytes, http_headers=None):
                     _comet_files = []
                     for _i, _u in enumerate(_comet_urls[:MAX_CAROUSEL_ITEMS], start=1):
                         try:
-                            _ext = ".mp4" if ".mp4" in _u.split("?")[0] else ".jpg"
+                            _ext = ".mp4" if _fb_is_video_url(_u) else ".jpg"
                             _comet_files.append(_fetch_media_url(_u, os.path.join(folder, f"{_i:03d}"), cap_bytes, _ext))
                         except Exception as _e74: _trace(f"FB Comet file {_i} failed: {type(_e74).__name__}")
                     _comet_files = _fb_dedupe_files(_comet_files)
                     if _comet_files:
-                        _trace(f"RESULT: OK via FB Comet, {len(_comet_files)} item(s)")
-                        return _comet_files
+                        if _fb_is_video_link(url):
+                            _vids92 = [p for p in _comet_files if os.path.splitext(p)[1].lower() in VIDEO_EXT]
+                            if _vids92:
+                                _trace(f"RESULT: OK via FB Comet, {len(_vids92)} video(s) (dropped poster frame(s))")
+                                return _vids92
+                            _trace("FB Comet: images-only for a video link, falling through to yt-dlp")
+                        else:
+                            _trace(f"RESULT: OK via FB Comet, {len(_comet_files)} item(s)")
+                            return _comet_files
             except Exception as _e74: _trace(f"FB Comet failed: {type(_e74).__name__}: {str(_e74)[:120]}")
         # ---- 1) yt-dlp ----
         try:
@@ -3786,9 +4202,15 @@ def download_carousel(url, output_dir, cap_bytes, http_headers=None):
             _trace(f"yt-dlp: info={'none' if info is None else 'ok'}, entries={len(entries)}")
             vf = [f for f in (info or {}).get("formats") or [] if f.get("vcodec") not in (None, "none")]
             if info and not entries and vf:
-                _trace("yt-dlp: single video, not a carousel")
-                shutil.rmtree(folder, ignore_errors=True)
-                return []
+                if "twitter.com" in low or "x.com" in low:
+                    # V97: yt-dlp reports a mixed X tweet as a single video
+                    # (photos hidden). Do NOT bail - fall through so
+                    # gallery-dl below can fetch the full set.
+                    _trace("yt-dlp: single video, but X may hide photos - trying gallery-dl")
+                else:
+                    _trace("yt-dlp: single video, not a carousel")
+                    shutil.rmtree(folder, ignore_errors=True)
+                    return []
             if len(entries) >= 2:
                 opts = dict(base)
                 opts.update({
@@ -3814,7 +4236,8 @@ def download_carousel(url, output_dir, cap_bytes, http_headers=None):
         _trace(f"after yt-dlp: {len(files)} file(s)")
 
         # ---- 2) gallery-dl (45s limit, 1 retry): photo posts and slideshows ----
-        if len(files) < 2 and (ytdlp_failed or not files):
+        _x97_mixed = ("twitter.com" in low or "x.com" in low)
+        if len(files) < 2 and (ytdlp_failed or not files or _x97_mixed):
             try:
                 gallery_ran = True
                 r = subprocess.run(
@@ -3847,19 +4270,33 @@ def download_carousel(url, output_dir, cap_bytes, http_headers=None):
                     _trace(f"FB scrape: {len(_fb_urls)} image URL(s) found")
                     _fb_files = []
                     for _i, _u in enumerate(_fb_urls[:MAX_CAROUSEL_ITEMS], start=1):
-                        try: _fb_files.append(_fetch_media_url(_u, os.path.join(folder, f"{_i:03d}"), cap_bytes, ".jpg"))
+                        try: _fb_files.append(_fetch_media_url(_u, os.path.join(folder, f"{_i:03d}"), cap_bytes, ".mp4" if _fb_is_video_url(_u) else ".jpg"))
                         except Exception: continue
                     _fb_files = _fb_dedupe_files(_fb_files)
                     if _fb_files:
-                        _trace(f"RESULT: OK via FB scrape, {len(_fb_files)} item(s)")
-                        return _fb_files
+                        if _fb_is_video_link(url):
+                            _vids92 = [p for p in _fb_files if os.path.splitext(p)[1].lower() in VIDEO_EXT]
+                            if _vids92:
+                                _trace(f"RESULT: OK via FB scrape, {len(_vids92)} video(s) (dropped poster frame(s))")
+                                return _vids92
+                            _trace("FB scrape: images-only for a video link, falling through")
+                        else:
+                            _trace(f"RESULT: OK via FB scrape, {len(_fb_files)} item(s)")
+                            return _fb_files
             except Exception as _e55: _trace(f"FB scrape failed: {type(_e55).__name__}")
         files = [p for p in files if os.path.getsize(p) <= cap_bytes][:MAX_CAROUSEL_ITEMS]
         # 2+ files is a carousel. Exactly 1 file is accepted only when it came from the
         # photo-post fallback (gallery-dl), so normal single videos are not touched.
         if len(files) >= 2 or (len(files) == 1 and gallery_ran):
-            _trace(f"RESULT: OK, {len(files)} item(s)")
-            return files
+            if _fb_is_video_link(url):
+                _vids92 = [p for p in files if os.path.splitext(p)[1].lower() in VIDEO_EXT]
+                if _vids92:
+                    _trace(f"RESULT: OK, {len(_vids92)} video(s) (dropped poster frame(s))")
+                    return _vids92
+                _trace("carousel: images-only for a video link, not returning poster")
+            else:
+                _trace(f"RESULT: OK, {len(files)} item(s)")
+                return files
         _trace("RESULT: no carousel obtained -> old single-image code will run")
     except Exception as e:
         _trace(f"download_carousel crashed: {type(e).__name__}: {e}")
@@ -4180,7 +4617,7 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                     _fb82_paths = []
                     for _i82, _u82 in enumerate(_fb82_urls[:MAX_CAROUSEL_ITEMS], start=1):
                         try:
-                            _ext82 = ".mp4" if ".mp4" in _u82.split("?")[0] else ".jpg"
+                            _ext82 = ".mp4" if _fb_is_video_url(_u82) else ".jpg"
                             _fb82_paths.append(_fetch_media_url(_u82, os.path.join(output_dir, f"img_{int(time.time())}_{_i82:02d}"), cap_bytes, _ext82))
                         except Exception:
                             continue
@@ -4201,6 +4638,16 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                 return [path], "original", f"{os.path.getsize(path)/(1024*1024):.1f}MB"
         raise ValueError("NO_IMAGES")
     else:
+        # V92: yt-dlp cannot read FB /share/ links ("Unsupported URL") - resolve to the
+        # canonical reel/watch URL for the download attempt. Cache saves below still use
+        # the original `url`, so cached share links keep working.
+        _dl_url = url
+        if "facebook.com/share/" in url.lower() or "fb.watch" in url.lower() or "fb.gg" in url.lower():
+            try: _dl_url = _resolve_share_link(url)
+            except Exception: _dl_url = url
+        # V88: YouTube's bot-check is non-deterministic - gate EVERY fallback on the
+        # whole set, never on one string, or fallbacks desync and the raw error escapes.
+        _NO_FMT = ("requested format", "player response", "failed to extract", "no video formats", "unable to download")
         tiers = [
             ("1080p", "bv*[height<=1080]+ba/b[height<=1080]"),
             ("720p", "bv*[height<=720]+ba/b[height<=720]"),
@@ -4226,7 +4673,7 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                     # sort by the SHORT side so vertical videos (e.g. 720x1280) are not rejected
                     opts.update({'format': 'bv*+ba/b', 'format_sort': [f"res:{qual_name[:-1]}"]})
                 with yt_dlp.YoutubeDL(opts) as ydl:
-                    info = ydl.extract_info(url, download=True)
+                    info = ydl.extract_info(_dl_url, download=True)
                     try:
                         vf = [f for f in (info.get('formats') or []) if f.get('vcodec') not in (None, 'none') and f.get('height')]
                         sizes = sorted({f.get('height') for f in vf})
@@ -4255,16 +4702,19 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                 last_err = e
                 # V15: block has many wordings - check lowercased. V11 only caught exact "not a bot / 429".
                 msg = str(e).lower()
-                if ("not a bot" in msg or "sign in to confirm" in msg or "429" in msg or "403" in msg or "forbidden" in msg or "failed to extract" in msg or "player response" in msg or "no video formats" in msg or "unable to download" in msg or "requested format" in msg):
+                if ("not a bot" in msg or "sign in to confirm" in msg or "429" in msg or "403" in msg or "forbidden" in msg or "failed to extract" in msg or "player response" in msg or "no video formats" in msg or "unable to download" in msg):
                     yt_blocked = True
                     break
+                if "requested format" in msg:
+                    # V87: format miss, NOT a block. Continue to next tier.
+                    continue
                 if "unsupported url" in msg:
                     break
                 continue
 
         # V78 YouTube BEST fallback: if tiers failed with "Requested format is not available", try plain 'best' (no height, no bv*+ba) with WARP opts.
         # 'best' is the most permissive format - it succeeds when bv*+ba finds nothing (e.g. only combined mp4 exists).
-        if _is_yt76 and not too_big and last_err is not None and "requested format" in str(last_err).lower():
+        if _is_yt76 and not too_big and last_err is not None and any(s in str(last_err).lower() for s in _NO_FMT):
             try:
                 _o_best = dict(ydl_opts); _o_best.update({'format': 'best', 'outtmpl': os.path.join(output_dir, '%(id)s_best.%(ext)s'), 'merge_output_format': 'mp4', 'ffmpeg_location': ffmpeg_path, 'max_filesize': cap_bytes})
                 with yt_dlp.YoutubeDL(_o_best) as _ydlb:
@@ -4297,6 +4747,28 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                         last_err = _e2
                         continue
             except Exception: pass
+        # V87: per-client fallback - one client per YoutubeDL call forces each
+        # client to be tried fully. V88: gated on the whole _NO_FMT set.
+        if _is_yt76 and not too_big and last_err is not None and any(s in str(last_err).lower() for s in _NO_FMT):
+            for _client in ["web_embedded", "tv", "android_vr", "web", "mweb", "ios", "android"]:
+                for _base_c in [_yt_ydl_opts_for_youtube({'http_headers': http_headers, 'socket_timeout': 30}), {'quiet': True, 'no_warnings': True, 'http_headers': http_headers, 'socket_timeout': 30}]:
+                    try:
+                        _o_c = dict(_base_c)
+                        _o_c.update({"extractor_args": {"youtube": {"player_client": [_client], "po_token": ["auto"]}}})
+                        if cookiefile: _o_c['cookiefile'] = cookiefile
+                        if user_id is not None and progress_key: _o_c['progress_hooks'] = [make_progress_hook(user_id, progress_key)]
+                        _o_c.update({'format': 'best', 'outtmpl': os.path.join(output_dir, f'%(id)s_client_{_client}.%(ext)s'), 'merge_output_format': 'mp4', 'ffmpeg_location': ffmpeg_path, 'max_filesize': cap_bytes})
+                        with yt_dlp.YoutubeDL(_o_c) as _ydl_c:
+                            _info_c = _ydl_c.extract_info(url, download=True)
+                            _p_c = _ydl_c.prepare_filename(_info_c)
+                            if not os.path.exists(_p_c) and os.path.exists(os.path.splitext(_p_c)[0]+'.mp4'): _p_c = os.path.splitext(_p_c)[0]+'.mp4'
+                            if os.path.exists(_p_c) and os.path.getsize(_p_c) > 1000 and os.path.getsize(_p_c) <= cap_bytes:
+                                save_to_file_cache(url, 'video', _p_c)
+                                return [_p_c], 'client_' + _client, f"{os.path.getsize(_p_c)/(1024*1024):.1f}MB"
+                    except Exception as _e_c:
+                        last_err = _e_c
+                        continue
+                # all clients tried, none returned formats - fall through to IG/lux
         # Instagram-specific fallback for a single Reel/video after yt-dlp fails.
         if not too_big and ("instagram.com" in url.lower() or "instagr.am" in url.lower()):
             insta_files = download_instagram_post(url, output_dir, cap_bytes, min_items=1)
@@ -4330,7 +4802,7 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                     if qual_name != "worst":
                         opts.update({'format': 'bv*+ba/b', 'format_sort': [f"res:{qual_name[:-1]}"]})
                     with yt_dlp.YoutubeDL(opts) as ydl:
-                        info = ydl.extract_info(url, download=True)
+                        info = ydl.extract_info(_dl_url, download=True)
                         path = ydl.prepare_filename(info)
                         if not os.path.exists(path) and os.path.exists(os.path.splitext(path)[0]+".mp4"): path = os.path.splitext(path)[0]+".mp4"
                         if os.path.exists(path):
@@ -4355,6 +4827,9 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                 raise ValueError("SITE_BLOCKED")
         if too_big or last_err is None:
             raise ValueError("FILE_TOO_LARGE")
+        # V88 safety net: never surface a raw yt-dlp DownloadError for these.
+        if any(s in str(last_err).lower() for s in _NO_FMT):
+            raise ValueError("YOUTUBE_NO_FORMATS")
         raise last_err
 
 def get_main_keyboard(lang_code, is_admin):
@@ -4711,7 +5186,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     assigned_network = get_global_ab_network(user_id)
     if assigned_network == "monetag":
         extra = [[InlineKeyboardButton("❌ Skip (Admin)", callback_data="admin_skip_ad")]] if user_id == ADMIN_ID else None
-        kb = adsgram_keyboard(user_id, "wall", msg_start, msg_end, extra)
+        kb = await asyncio.to_thread(adsgram_keyboard, user_id, "wall", msg_start, msg_end, extra)
         if kb: await update.message.reply_text("📺 **Sponsor**\nTap **Watch Ad**, finish the ad in the Mini App, then tap **Check & Get +1**.", reply_markup=kb, parse_mode="Markdown")
         else: await update.message.reply_text("⚠️ Ad server busy, try again in a moment.")
         return
@@ -4740,7 +5215,7 @@ async def _pause_batch_for_ad(bot, user_id, chat_id, urls, index, target_destina
         paused_batches.pop(user_id, None)
     assigned_network = get_global_ab_network(user_id)
     if assigned_network == "monetag":
-        kb = adsgram_keyboard(user_id, "wall", 0, 0)
+        kb = await asyncio.to_thread(adsgram_keyboard, user_id, "wall", 0, 0)
         await bot.send_message(chat_id=chat_id, text=t["limit_batch"].format(index, len(urls)), reply_markup=kb, parse_mode="Markdown")
     else:
         # FIX - Batch pause after 3, Adsterra: EXACTLY like 2nd image + tutorial video + Adsterra text + 3 buttons
@@ -4770,123 +5245,101 @@ async def process_url_batch(bot, user_id, chat_id, target_destination_id, urls, 
     t = LANGUAGES.get(lang, LANGUAGES["en"])
     success_count = fail_count = 0
     active_batch_sessions[user_id] = True
-    stop_markup = InlineKeyboardMarkup([[InlineKeyboardButton("🛑 Stop Batch", callback_data="stop_batch")]])
-    batch_notice = await bot.send_message(chat_id=chat_id, text=t["batch_start"].format(download_type.upper(), len(urls)), reply_markup=stop_markup, parse_mode="Markdown")
-    for index, url in enumerate(urls[start_index:], start=start_index+1):
-        if not active_batch_sessions.get(user_id, False): break
-        # FIX: Download Limits were only checked for single downloads, batch bypassed them.
-        # Now batch also checks duration/size limits per link before charging credit.
-        if user_id != ADMIN_ID:
-            try:
-                _b_meta = await asyncio.to_thread(get_social_metadata, url) if get_social_metadata else None
-                if _b_meta:
-                    _b_key = detect_platform_key(url, _b_meta.get("platform", ""))
-                    _b_limits = get_platform_limits(_b_key)
-                    _b_cost, _b_time_ok, _b_size_ok = calculate_cost_and_limits(_b_meta, _b_limits)
-                    if not _b_time_ok or not _b_size_ok:
-                        _why = []
-                        if not _b_time_ok: _why.append(f"⏱️ Duration exceeds {_b_limits['min']} min for {_b_key}")
-                        if not _b_size_ok: _why.append(f"📦 Est. size exceeds {_b_limits['mb']} MB for {_b_key}")
-                        await bot.send_message(chat_id=chat_id, text=f"❌ Skipping link {index}/{len(urls)} — limit:\n" + "\n".join(_why), reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
-                        continue
-            except Exception as _be: logger.warning(f"Batch limit check failed for {url}: {_be}")
-        credit_charged = False
-        if user_id == ADMIN_ID:
-            res_data = {"status": "allowed", "left": 999}
-        else:
-            try:
-                response = requests.post(f"{WEB_BASE_URL}/check-download", json={"user_id": user_id, "is_batch": True}, headers=API_HEADERS, timeout=8)
-                if response.status_code != 200:
-                    raise RuntimeError(f"credit API HTTP {response.status_code}")
-                res_data = response.json()
-            except Exception as e:
-                logger.error("Batch credit check failed for %s: %s", user_id, e)
-                await bot.send_message(chat_id=chat_id, text="⚠️ I couldn't verify your batch credits right now. Please try again in a moment; I stopped safely instead of allowing a free download.", reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
-                break
+    try:
+        stop_markup = InlineKeyboardMarkup([[InlineKeyboardButton("🛑 Stop Batch", callback_data="stop_batch")]])
+        batch_notice = await bot.send_message(chat_id=chat_id, text=t["batch_start"].format(download_type.upper(), len(urls)), reply_markup=stop_markup, parse_mode="Markdown")
+        for index, url in enumerate(urls[start_index:], start=start_index+1):
+            if not active_batch_sessions.get(user_id, False): break
+            # FIX: Download Limits were only checked for single downloads, batch bypassed them.
+            # Now batch also checks duration/size limits per link before charging credit.
+            if user_id != ADMIN_ID:
+                try:
+                    _b_meta = await asyncio.to_thread(get_social_metadata, url) if get_social_metadata else None
+                    if _b_meta:
+                        _b_key = detect_platform_key(url, _b_meta.get("platform", ""))
+                        _b_limits = get_platform_limits(_b_key)
+                        _b_cost, _b_time_ok, _b_size_ok = calculate_cost_and_limits(_b_meta, _b_limits)
+                        if not _b_time_ok or not _b_size_ok:
+                            _why = []
+                            if not _b_time_ok: _why.append(f"⏱️ Duration exceeds {_b_limits['min']} min for {_b_key}")
+                            if not _b_size_ok: _why.append(f"📦 Est. size exceeds {_b_limits['mb']} MB for {_b_key}")
+                            await bot.send_message(chat_id=chat_id, text=f"❌ Skipping link {index}/{len(urls)} — limit:\n" + "\n".join(_why), reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
+                            continue
+                except Exception as _be: logger.warning(f"Batch limit check failed for {url}: {_be}")
+            credit_charged = False
+            if user_id == ADMIN_ID:
+                res_data = {"status": "allowed", "left": 999}
+            else:
+                try:
+                    response = await asyncio.to_thread(requests.post, f"{WEB_BASE_URL}/check-download", json={"user_id": user_id, "is_batch": True}, headers=API_HEADERS, timeout=8)
+                    if response.status_code != 200:
+                        raise RuntimeError(f"credit API HTTP {response.status_code}")
+                    res_data = response.json()
+                except Exception as e:
+                    logger.error("Batch credit check failed for %s: %s", user_id, e)
+                    await bot.send_message(chat_id=chat_id, text="⚠️ I couldn't verify your batch credits right now. Please try again in a moment; I stopped safely instead of allowing a free download.", reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
+                    break
 
-        if res_data.get("status") != "allowed" and user_id != ADMIN_ID:
-            if res_data.get("status") != "blocked":
-                await bot.send_message(chat_id=chat_id, text="⚠️ The credit server returned an unexpected response. Please try again.", reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
-                break
-            reset_batch_ad_progress(user_id)
-            if get_global_ab_network(user_id) == "monetag":
+            if res_data.get("status") != "allowed" and user_id != ADMIN_ID:
+                if res_data.get("status") != "blocked":
+                    await bot.send_message(chat_id=chat_id, text="⚠️ The credit server returned an unexpected response. Please try again.", reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
+                    break
+                reset_batch_ad_progress(user_id)
+                if get_global_ab_network(user_id) == "monetag":
+                    paused_batches[user_id] = {"urls": urls, "next_index": index-1, "target_destination_id": target_destination_id, "chat_id": chat_id, "dl_type": download_type}
+                    kb = await asyncio.to_thread(adsgram_keyboard, user_id, "wall", 0, 0)
+                    await bot.send_message(chat_id=chat_id, text=t["limit_batch"].format(index, len(urls)), reply_markup=kb, parse_mode="Markdown")
+                    break
+                bridge_link = f"{BRIDGE_URL}?user={user_id}&start_msg=0&end_msg=0"
+                if not prepare_ad_session(user_id, 0, 0):
+                    await bot.send_message(chat_id=chat_id, text="⚠️ Ad server busy. Please try again in a moment.", reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
+                    break
+                # FIX - Batch OUT OF CREDITS, Adsterra: same 2nd-image layout. This is the branch in your 4:54 screenshot: Item 2/7 done, link 3 blocked.
+                AD_KIND_BY_USER[user_id] = "batch"
                 paused_batches[user_id] = {"urls": urls, "next_index": index-1, "target_destination_id": target_destination_id, "chat_id": chat_id, "dl_type": download_type}
-                kb = adsgram_keyboard(user_id, "wall", 0, 0)
-                await bot.send_message(chat_id=chat_id, text=t["limit_batch"].format(index, len(urls)), reply_markup=kb, parse_mode="Markdown")
-                break
-            bridge_link = f"{BRIDGE_URL}?user={user_id}&start_msg=0&end_msg=0"
-            if not prepare_ad_session(user_id, 0, 0):
-                await bot.send_message(chat_id=chat_id, text="⚠️ Ad server busy. Please try again in a moment.", reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
-                break
-            # FIX - Batch OUT OF CREDITS, Adsterra: same 2nd-image layout. This is the branch in your 4:54 screenshot: Item 2/7 done, link 3 blocked.
-            AD_KIND_BY_USER[user_id] = "batch"
-            paused_batches[user_id] = {"urls": urls, "next_index": index-1, "target_destination_id": target_destination_id, "chat_id": chat_id, "dl_type": download_type}
-            try:
-                await bot.forward_message(chat_id=chat_id, from_chat_id=PRIVATE_CHANNEL_ID, message_id=TUTORIAL_MESSAGE_ID)
-                await asyncio.sleep(0.2)
-            except Exception:
-                try: await bot.copy_message(chat_id=chat_id, from_chat_id=PRIVATE_CHANNEL_ID, message_id=TUTORIAL_MESSAGE_ID)
-                except Exception: pass
-            _out_header = f"⏸️ Batch out of credits at {index}/{len(urls)} — Watch ad to continue.\n\n"
-            _out_full = _out_header + "🧪 AD PLACEMENT TEST (Adsterra)\n\n1️⃣ User sends link\n2️⃣ LIMIT REACHED screen appears\n3️⃣ Stay 20s on ad page\n4️⃣ Tap Check & Get +1\n\n👇 TRY THE AD NOW:" + ADSTERRA_USER_GUIDE
-            keyboard = [
-                [InlineKeyboardButton("🔓 Open Link & Watch Timer ⏰ 20s +1", url=bridge_link)],
-                [InlineKeyboardButton("📢 Join Public Channel 💜", url=PUBLIC_CHANNEL_URL)],
-                [InlineKeyboardButton("💜 Check & Get Files ✅ +1", callback_data="verify_user")],
-            ]
-            await bot.send_message(chat_id=chat_id, text=_out_full, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
-            break
-        credit_charged = user_id != ADMIN_ID
-        try:
-            status_msg = await bot.send_message(chat_id=chat_id, text=f"📥 [{index}/{len(urls)}] {t['dl_video']}")
-        except Exception as e:
-            logger.warning("Could not create batch status message for %s: %s", user_id, e)
-            if credit_charged:
-                refund_download_counter(user_id, is_batch=True)
-            fail_count += 1
-            continue
-        try:
-            ckey = await get_canonical_key(url, chat_id, bot)
-            cache = load_json_file(CACHE_FILE)
-            
-            if ckey in cache and "file_id" in cache[ckey] and "qualities" not in cache[ckey]:
-                cache[ckey]["qualities"] = {"720p": {"file_id": cache[ckey]["file_id"], "vault_msg_id": cache[ckey].get("vault_msg_id"), "size": cache[ckey].get("size", "unknown")}}
-                del cache[ckey]["file_id"]
-                save_json_file(CACHE_FILE, cache)
-
-            # ===== EDIT D1: batch carousel cache hit =====
-            if ckey in cache and cache[ckey].get("type") == "carousel":
                 try:
-                    ids = await send_cached_carousel(bot, target_destination_id, cache[ckey], ckey)
-                    if not ids:
-                        raise RuntimeError("Cached carousel contained no deliverable items")
-                    credit_charged = False
-                    if target_destination_id == chat_id:
-                        asyncio.create_task(schedule_deletion(bot, chat_id, ids, 540))
-                    cache[ckey]["hits"] = cache[ckey].get("hits", 0) + 1
+                    await bot.forward_message(chat_id=chat_id, from_chat_id=PRIVATE_CHANNEL_ID, message_id=TUTORIAL_MESSAGE_ID)
+                    await asyncio.sleep(0.2)
+                except Exception:
+                    try: await bot.copy_message(chat_id=chat_id, from_chat_id=PRIVATE_CHANNEL_ID, message_id=TUTORIAL_MESSAGE_ID)
+                    except Exception: pass
+                _out_header = f"⏸️ Batch out of credits at {index}/{len(urls)} — Watch ad to continue.\n\n"
+                _out_full = _out_header + "🧪 AD PLACEMENT TEST (Adsterra)\n\n1️⃣ User sends link\n2️⃣ LIMIT REACHED screen appears\n3️⃣ Stay 20s on ad page\n4️⃣ Tap Check & Get +1\n\n👇 TRY THE AD NOW:" + ADSTERRA_USER_GUIDE
+                keyboard = [
+                    [InlineKeyboardButton("🔓 Open Link & Watch Timer ⏰ 20s +1", url=bridge_link)],
+                    [InlineKeyboardButton("📢 Join Public Channel 💜", url=PUBLIC_CHANNEL_URL)],
+                    [InlineKeyboardButton("💜 Check & Get Files ✅ +1", callback_data="verify_user")],
+                ]
+                await bot.send_message(chat_id=chat_id, text=_out_full, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+                break
+            credit_charged = user_id != ADMIN_ID
+            try:
+                status_msg = await bot.send_message(chat_id=chat_id, text=f"📥 [{index}/{len(urls)}] {t['dl_video']}")
+            except Exception as e:
+                logger.warning("Could not create batch status message for %s: %s", user_id, e)
+                if credit_charged:
+                    refund_download_counter(user_id, is_batch=True)
+                fail_count += 1
+                continue
+            try:
+                ckey = await get_canonical_key(url, chat_id, bot)
+                cache = load_json_file(CACHE_FILE)
+            
+                if ckey in cache and "file_id" in cache[ckey] and "qualities" not in cache[ckey]:
+                    cache[ckey]["qualities"] = {"720p": {"file_id": cache[ckey]["file_id"], "vault_msg_id": cache[ckey].get("vault_msg_id"), "size": cache[ckey].get("size", "unknown")}}
+                    del cache[ckey]["file_id"]
                     save_json_file(CACHE_FILE, cache)
-                    await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
-                    success_count += 1
-                    credit_charged = False
-                    if user_id != ADMIN_ID and record_batch_success_for_ad(user_id):
-                        await _pause_batch_for_ad(bot, user_id, chat_id, urls, index, target_destination_id, download_type, t, can_resume=index < len(urls))
-                        break
-                    continue
-                except Exception as e: logger.error(f"Batch carousel cache fail {ckey}: {e}")
-            # =============================================
-            
-            # V16: images cache hit - for images batch, and for video batch where link is actually an image (mixed batch).
-            if ckey in cache and cache[ckey].get("type") == "images":
-                _cq = cache[ckey].get("qualities", {})
-                if "original" in _cq:
+
+                # ===== EDIT D1: batch carousel cache hit =====
+                if ckey in cache and cache[ckey].get("type") == "carousel" and not _fb_stale_poster_cache(cache[ckey], url, download_type):
                     try:
-                        _cached_img = _cq["original"]
-                        sent = await bot.send_photo(chat_id=target_destination_id, photo=_cached_img["file_id"], caption=f"Item {index}/{len(urls)} ⚡ Cached [original]")
+                        ids = await send_cached_carousel(bot, target_destination_id, cache[ckey], ckey)
+                        if not ids:
+                            raise RuntimeError("Cached carousel contained no deliverable items")
                         credit_charged = False
                         if target_destination_id == chat_id:
-                            warn = await bot.send_message(chat_id=target_destination_id, text="⏳ Auto-deletes in 9 mins")
-                            asyncio.create_task(schedule_deletion(bot, target_destination_id, [sent.message_id, warn.message_id], 540))
-                        cache[ckey]["hits"] = cache[ckey].get("hits",0)+1
+                            asyncio.create_task(schedule_deletion(bot, chat_id, ids, 540))
+                        cache[ckey]["hits"] = cache[ckey].get("hits", 0) + 1
                         save_json_file(CACHE_FILE, cache)
                         await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
                         success_count += 1
@@ -4895,147 +5348,174 @@ async def process_url_batch(bot, user_id, chat_id, target_destination_id, urls, 
                             await _pause_batch_for_ad(bot, user_id, chat_id, urls, index, target_destination_id, download_type, t, can_resume=index < len(urls))
                             break
                         continue
-                    except Exception as e: logger.error(f"Batch image cache fail {ckey}: {e}")
-            if ckey in cache and cache[ckey].get("type") == "video":
-                qualities_order = ["1080p", "720p", "480p", "360p", "240p", "worst"]
-                cached_qualities = cache[ckey].get("qualities", {})
-                best_cached_quality = None
-                for q in qualities_order:
-                    if q in cached_qualities:
-                        best_cached_quality = q
-                        break
-                if best_cached_quality:
-                    try:
-                        cached = cached_qualities[best_cached_quality]
-                        qual_tag = f"[{best_cached_quality}]"
-                        sent = await bot.send_video(chat_id=target_destination_id, video=cached["file_id"], caption=f"Item {index}/{len(urls)} ⚡ Cached {qual_tag}")
-                        credit_charged = False
-                        if target_destination_id == chat_id:
-                            warn = await bot.send_message(chat_id=target_destination_id, text="⏳ Auto-deletes in 9 mins")
-                            asyncio.create_task(schedule_deletion(bot, target_destination_id, [sent.message_id, warn.message_id], 540))
-                        cache[ckey]["hits"] = cache[ckey].get("hits",0)+1
-                        save_json_file(CACHE_FILE, cache)
-                        await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
-                        success_count += 1
-                        credit_charged = False
-                        if user_id != ADMIN_ID and record_batch_success_for_ad(user_id):
-                            await _pause_batch_for_ad(bot, user_id, chat_id, urls, index, target_destination_id, download_type, t, can_resume=index < len(urls))
-                            break
-                        continue
-                    except Exception as e: logger.error(f"Batch cache fail {ckey}: {e}")
+                    except Exception as e: logger.error(f"Batch carousel cache fail {ckey}: {e}")
+                # =============================================
             
-            free_mb = shutil.disk_usage(".").free // (1024*1024)
-            min_free = get_min_free_disk_mb()
-            effective_max_mb = mtproto_limit_mb()
-            if free_mb < min_free + 150: effective_max_mb = min(effective_max_mb, 50)
+                # V16: images cache hit - for images batch, and for video batch where link is actually an image (mixed batch).
+                if ckey in cache and cache[ckey].get("type") == "images" and not (download_type == "video" and _fb_is_video_link(url)):
+                    _cq = cache[ckey].get("qualities", {})
+                    if "original" in _cq:
+                        try:
+                            _cached_img = _cq["original"]
+                            sent = await bot.send_photo(chat_id=target_destination_id, photo=_cached_img["file_id"], caption=f"Item {index}/{len(urls)} ⚡ Cached [original]")
+                            credit_charged = False
+                            if target_destination_id == chat_id:
+                                warn = await bot.send_message(chat_id=target_destination_id, text="⏳ Auto-deletes in 9 mins")
+                                asyncio.create_task(schedule_deletion(bot, target_destination_id, [sent.message_id, warn.message_id], 540))
+                            cache[ckey]["hits"] = cache[ckey].get("hits",0)+1
+                            save_json_file(CACHE_FILE, cache)
+                            await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
+                            success_count += 1
+                            credit_charged = False
+                            if user_id != ADMIN_ID and record_batch_success_for_ad(user_id):
+                                await _pause_batch_for_ad(bot, user_id, chat_id, urls, index, target_destination_id, download_type, t, can_resume=index < len(urls))
+                                break
+                            continue
+                        except Exception as e: logger.error(f"Batch image cache fail {ckey}: {e}")
+                if ckey in cache and cache[ckey].get("type") == "video":
+                    qualities_order = ["1080p", "720p", "480p", "360p", "240p", "worst"]
+                    cached_qualities = cache[ckey].get("qualities", {})
+                    best_cached_quality = None
+                    for q in qualities_order:
+                        if q in cached_qualities:
+                            best_cached_quality = q
+                            break
+                    if best_cached_quality:
+                        try:
+                            cached = cached_qualities[best_cached_quality]
+                            qual_tag = f"[{best_cached_quality}]"
+                            sent = await bot.send_video(chat_id=target_destination_id, video=cached["file_id"], caption=f"Item {index}/{len(urls)} ⚡ Cached {qual_tag}")
+                            credit_charged = False
+                            if target_destination_id == chat_id:
+                                warn = await bot.send_message(chat_id=target_destination_id, text="⏳ Auto-deletes in 9 mins")
+                                asyncio.create_task(schedule_deletion(bot, target_destination_id, [sent.message_id, warn.message_id], 540))
+                            cache[ckey]["hits"] = cache[ckey].get("hits",0)+1
+                            save_json_file(CACHE_FILE, cache)
+                            await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
+                            success_count += 1
+                            credit_charged = False
+                            if user_id != ADMIN_ID and record_batch_success_for_ad(user_id):
+                                await _pause_batch_for_ad(bot, user_id, chat_id, urls, index, target_destination_id, download_type, t, can_resume=index < len(urls))
+                                break
+                            continue
+                        except Exception as e: logger.error(f"Batch cache fail {ckey}: {e}")
+            
+                free_mb = shutil.disk_usage(".").free // (1024*1024)
+                min_free = get_min_free_disk_mb()
+                effective_max_mb = mtproto_limit_mb()
+                if free_mb < min_free + 150: effective_max_mb = min(effective_max_mb, 50)
                 
-            # V16: fresh download - if video fails and link is actually an image (mixed batch), fall back to images engine.
-            _eff_dl_type = download_type
-            file_paths, res, size = None, None, None
-            try:
-                file_paths, res, size = await asyncio.to_thread(download_media_engine, url, download_type, effective_max_mb)
-            except Exception:
-                file_paths = None
-            if (not file_paths) and download_type in ("video", "audio"):
+                # V16: fresh download - if video fails and link is actually an image (mixed batch), fall back to images engine.
+                _eff_dl_type = download_type
+                file_paths, res, size = None, None, None
                 try:
-                    _fp2, _res2, _sz2 = await asyncio.to_thread(download_media_engine, url, "images", effective_max_mb)
-                    if _fp2:
-                        file_paths, res, size = _fp2, _res2, _sz2
-                        _eff_dl_type = "images"
+                    file_paths, res, size = await asyncio.to_thread(download_media_engine, url, download_type, effective_max_mb)
                 except Exception:
                     file_paths = None
+                if (not file_paths) and download_type in ("video", "audio") and not _fb_is_video_link(url):
+                    try:
+                        _fp2, _res2, _sz2 = await asyncio.to_thread(download_media_engine, url, "images", effective_max_mb)
+                        if _fp2:
+                            file_paths, res, size = _fp2, _res2, _sz2
+                            _eff_dl_type = "images"
+                    except Exception:
+                        file_paths = None
 
-            # ===== EDIT D2: batch fresh carousel =====
-            if file_paths and res == "carousel":
-                try:
-                    results = await send_carousel(bot, target_destination_id, file_paths, ckey, status_msg, send_video_file)
+                # ===== EDIT D2: batch fresh carousel =====
+                if file_paths and res == "carousel":
+                    try:
+                        results = await send_carousel(bot, target_destination_id, file_paths, ckey, status_msg, send_video_file)
+                        if results:
+                            credit_charged = False
+                            await save_carousel_cache(bot, ckey, results, size)
+                            if target_destination_id == chat_id:
+                                asyncio.create_task(schedule_deletion(bot, chat_id, [r["message_id"] for r in results], 540))
+                    finally:
+                        shutil.rmtree(os.path.dirname(file_paths[0]), ignore_errors=True)
                     if results:
+                        await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
+                        success_count += 1
+                        if user_id != ADMIN_ID and record_batch_success_for_ad(user_id):
+                            await _pause_batch_for_ad(bot, user_id, chat_id, urls, index, target_destination_id, download_type, t, can_resume=index < len(urls))
+                            break
+                    else:
+                        fail_count += 1
+                        await bot.edit_message_text(chat_id=chat_id, message_id=status_msg.message_id, text=f"❌ [{index}] {t['failed_generic']}")
+                        if credit_charged:
+                            refund_download_counter(user_id, is_batch=True)
+                            credit_charged = False
+                    await asyncio.sleep(3)
+                    continue
+                # =========================================
+
+                if file_paths and os.path.exists(file_paths[0]):
+                    # V16: images batch / image fallback sends as photo, not video. Same image engine as single download.
+                    if _eff_dl_type == "images" and res == "original":
+                        sent = await bot.send_photo(chat_id=target_destination_id, photo=open(file_paths[0], 'rb'), caption=f"Item {index}/{len(urls)} [original] Size {size}")
                         credit_charged = False
-                        await save_carousel_cache(bot, ckey, results, size)
                         if target_destination_id == chat_id:
-                            asyncio.create_task(schedule_deletion(bot, chat_id, [r["message_id"] for r in results], 540))
-                finally:
-                    shutil.rmtree(os.path.dirname(file_paths[0]), ignore_errors=True)
-                if results:
-                    await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
-                    success_count += 1
-                    if user_id != ADMIN_ID and record_batch_success_for_ad(user_id):
-                        await _pause_batch_for_ad(bot, user_id, chat_id, urls, index, target_destination_id, download_type, t, can_resume=index < len(urls))
-                        break
+                            warn = await bot.send_message(chat_id=target_destination_id, text="⏳ Auto-deletes in 9 mins")
+                            asyncio.create_task(schedule_deletion(bot, target_destination_id, [sent.message_id, warn.message_id], 540))
+                        try:
+                            vmsg = await bot.send_photo(chat_id=VIDEO_VAULT_ID, photo=sent.photo[-1].file_id, caption=ckey)
+                            cache = load_json_file(CACHE_FILE)
+                            if ckey not in cache: cache[ckey] = {"type": "images", "timestamp": time.time(), "qualities": {}, "hits": 0}
+                            cache[ckey]["type"] = "images"
+                            cache[ckey]["qualities"]["original"] = {"file_id": sent.photo[-1].file_id, "vault_msg_id": vmsg.message_id, "size": size}
+                            save_json_file(CACHE_FILE, cache)
+                        except Exception as e: logger.error(f"Vault save img: {e}")
+                        os.remove(file_paths[0])
+                        await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
+                        success_count += 1
+                        credit_charged = False
+                        if user_id != ADMIN_ID and record_batch_success_for_ad(user_id):
+                            await _pause_batch_for_ad(bot, user_id, chat_id, urls, index, target_destination_id, download_type, t, can_resume=index < len(urls))
+                            break
+                    else:
+                        qual_tag = f"[{res}]"
+                        sent = await send_video_file(bot, chat_id, target_destination_id, file_paths[0], f"Item {index}/{len(urls)} {qual_tag} Size {size}", None, status_msg)
+                        credit_charged = False
+                        if target_destination_id == chat_id:
+                            warn = await bot.send_message(chat_id=target_destination_id, text="⏳ Auto-deletes in 9 mins")
+                            asyncio.create_task(schedule_deletion(bot, target_destination_id, [sent.message_id, warn.message_id], 540))
+                        try:
+                            vmsg = await bot.send_video(chat_id=VIDEO_VAULT_ID, video=sent.video.file_id, caption=f"{ckey} [{res}]")
+                            cache = load_json_file(CACHE_FILE)
+                            if ckey not in cache: cache[ckey] = {"type": "video", "timestamp": time.time(), "qualities": {}, "hits": 0}
+                            cache[ckey]["qualities"][res] = {"file_id": sent.video.file_id, "vault_msg_id": vmsg.message_id, "size": size}
+                            save_json_file(CACHE_FILE, cache)
+                        except Exception as e: logger.error(f"Vault save: {e}")
+                        os.remove(file_paths[0])
+                        await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
+                        success_count += 1
+                        credit_charged = False
+                        if user_id != ADMIN_ID and record_batch_success_for_ad(user_id):
+                            await _pause_batch_for_ad(bot, user_id, chat_id, urls, index, target_destination_id, download_type, t, can_resume=index < len(urls))
+                            break
                 else:
-                    fail_count += 1
                     await bot.edit_message_text(chat_id=chat_id, message_id=status_msg.message_id, text=f"❌ [{index}] {t['failed_generic']}")
+                    fail_count += 1
                     if credit_charged:
                         refund_download_counter(user_id, is_batch=True)
                         credit_charged = False
-                await asyncio.sleep(3)
-                continue
-            # =========================================
-
-            if file_paths and os.path.exists(file_paths[0]):
-                # V16: images batch / image fallback sends as photo, not video. Same image engine as single download.
-                if _eff_dl_type == "images" and res == "original":
-                    sent = await bot.send_photo(chat_id=target_destination_id, photo=open(file_paths[0], 'rb'), caption=f"Item {index}/{len(urls)} [original] Size {size}")
-                    credit_charged = False
-                    if target_destination_id == chat_id:
-                        warn = await bot.send_message(chat_id=target_destination_id, text="⏳ Auto-deletes in 9 mins")
-                        asyncio.create_task(schedule_deletion(bot, target_destination_id, [sent.message_id, warn.message_id], 540))
-                    try:
-                        vmsg = await bot.send_photo(chat_id=VIDEO_VAULT_ID, photo=sent.photo[-1].file_id, caption=ckey)
-                        cache = load_json_file(CACHE_FILE)
-                        if ckey not in cache: cache[ckey] = {"type": "images", "timestamp": time.time(), "qualities": {}, "hits": 0}
-                        cache[ckey]["type"] = "images"
-                        cache[ckey]["qualities"]["original"] = {"file_id": sent.photo[-1].file_id, "vault_msg_id": vmsg.message_id, "size": size}
-                        save_json_file(CACHE_FILE, cache)
-                    except Exception as e: logger.error(f"Vault save img: {e}")
-                    os.remove(file_paths[0])
-                    await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
-                    success_count += 1
-                    credit_charged = False
-                    if user_id != ADMIN_ID and record_batch_success_for_ad(user_id):
-                        await _pause_batch_for_ad(bot, user_id, chat_id, urls, index, target_destination_id, download_type, t, can_resume=index < len(urls))
-                        break
-                else:
-                    qual_tag = f"[{res}]"
-                    sent = await send_video_file(bot, chat_id, target_destination_id, file_paths[0], f"Item {index}/{len(urls)} {qual_tag} Size {size}", None, status_msg)
-                    credit_charged = False
-                    if target_destination_id == chat_id:
-                        warn = await bot.send_message(chat_id=target_destination_id, text="⏳ Auto-deletes in 9 mins")
-                        asyncio.create_task(schedule_deletion(bot, target_destination_id, [sent.message_id, warn.message_id], 540))
-                    try:
-                        vmsg = await bot.send_video(chat_id=VIDEO_VAULT_ID, video=sent.video.file_id, caption=f"{ckey} [{res}]")
-                        cache = load_json_file(CACHE_FILE)
-                        if ckey not in cache: cache[ckey] = {"type": "video", "timestamp": time.time(), "qualities": {}, "hits": 0}
-                        cache[ckey]["qualities"][res] = {"file_id": sent.video.file_id, "vault_msg_id": vmsg.message_id, "size": size}
-                        save_json_file(CACHE_FILE, cache)
-                    except Exception as e: logger.error(f"Vault save: {e}")
-                    os.remove(file_paths[0])
-                    await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
-                    success_count += 1
-                    credit_charged = False
-                    if user_id != ADMIN_ID and record_batch_success_for_ad(user_id):
-                        await _pause_batch_for_ad(bot, user_id, chat_id, urls, index, target_destination_id, download_type, t, can_resume=index < len(urls))
-                        break
-            else:
-                await bot.edit_message_text(chat_id=chat_id, message_id=status_msg.message_id, text=f"❌ [{index}] {t['failed_generic']}")
+            except Exception as e:
+                try: await bot.edit_message_text(chat_id=chat_id, message_id=status_msg.message_id, text=f"❌ [{index}] {str(e)[:50]}")
+                except: pass
                 fail_count += 1
                 if credit_charged:
                     refund_download_counter(user_id, is_batch=True)
                     credit_charged = False
-        except Exception as e:
-            try: await bot.edit_message_text(chat_id=chat_id, message_id=status_msg.message_id, text=f"❌ [{index}] {str(e)[:50]}")
-            except: pass
-            fail_count += 1
-            if credit_charged:
-                refund_download_counter(user_id, is_batch=True)
-                credit_charged = False
-        await asyncio.sleep(3)
-    if user_id in active_batch_sessions: del active_batch_sessions[user_id]
-    try: await bot.delete_message(chat_id=chat_id, message_id=batch_notice.message_id)
-    except: pass
-    if user_id not in paused_batches:
-        dest = t["batch_done_chan"].format(success_count, fail_count, success_count) if target_destination_id != chat_id else t["batch_done"].format(success_count, fail_count, success_count)
-        await bot.send_message(chat_id=chat_id, text=dest, reply_markup=get_main_keyboard(get_lang(user_id), user_id == ADMIN_ID), parse_mode="Markdown")
+            await asyncio.sleep(3)
+        if user_id in active_batch_sessions: del active_batch_sessions[user_id]
+        try: await bot.delete_message(chat_id=chat_id, message_id=batch_notice.message_id)
+        except: pass
+        if user_id not in paused_batches:
+            dest = t["batch_done_chan"].format(success_count, fail_count, success_count) if target_destination_id != chat_id else t["batch_done"].format(success_count, fail_count, success_count)
+            await bot.send_message(chat_id=chat_id, text=dest, reply_markup=get_main_keyboard(get_lang(user_id), user_id == ADMIN_ID), parse_mode="Markdown")
+    finally:
+        # V86: flag MUST clear even if the batch crashes mid-loop, or every
+        # later link is silently swallowed by the batch-running check.
+        active_batch_sessions.pop(user_id, None)
 
 async def handle_user_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.message.from_user.id
@@ -5368,30 +5848,48 @@ async def send_music_results(bot, chat_id, user_id, query, offset, t):
     MUSIC_SEARCHING.pop(user_id, None)
 
 async def _music_download_song(bot, chat_id, user_id, video_id, t):
-    """Download one music song as audio, 1 credit, cached if available. Assumes credit check already done."""
-    url = f"https://www.youtube.com/watch?v={video_id}"
-    meta = None
+    """Download one music song as audio, 1 credit, cached if available. Assumes credit check already done.
+    V97: in-flight guard (a 2nd tap while downloading waits, no duplicate) +
+    1 silent retry (1st tap used to show nothing and the user had to tap
+    again - the retry hits the file cache and delivers the file)."""
+    _mkey = (user_id, video_id)
+    MUSIC_DOWNLOADING.add(_mkey)
     try:
-        # Use stored search result for title if we have it
-        for _uid, _d in list(MUSIC_RESULTS.items()):
-            if _uid == user_id:
-                for _r in _d.get("results", []):
-                    if _r.get("video_id") == video_id:
-                        meta = {"title": _r.get("title"), "poster": _r.get("channel"), "duration_sec": _r.get("duration_sec"), "views": _r.get("view_count"), "platform": "youtube", "est_size_mb": 0.0}
-                        break
-    except Exception: pass
-    if not meta:
-        try: meta = await asyncio.to_thread(get_social_metadata, url)
-        except Exception: meta = None
-    can_dl = await acquire_slot()
-    if can_dl:
-        try: await cached_download_and_send(bot, chat_id, user_id, url, "audio", t, 1, meta=meta)
-        finally: await release_slot()
-    else:
-        pos = download_queue.qsize()+1
-        await download_queue.put({'func': cached_download_and_send, 'args': (bot, chat_id, user_id, url, "audio", t), 'kwargs': {'credit_cost': 1, 'meta': meta}})
-        free_mb = shutil.disk_usage(".").free // (1024*1024)
-        await bot.send_message(chat_id=chat_id, text=t["server_busy"].format(active_downloads, MAX_CONCURRENT_SHORT, free_mb, pos), parse_mode="Markdown", reply_markup=get_main_keyboard(get_lang(user_id), user_id == ADMIN_ID))
+        url = f"https://www.youtube.com/watch?v={video_id}"
+        meta = None
+        try:
+            # Use stored search result for title if we have it
+            for _uid, _d in list(MUSIC_RESULTS.items()):
+                if _uid == user_id:
+                    for _r in _d.get("results", []):
+                        if _r.get("video_id") == video_id:
+                            meta = {"title": _r.get("title"), "poster": _r.get("channel"), "duration_sec": _r.get("duration_sec"), "views": _r.get("view_count"), "platform": "youtube", "est_size_mb": 0.0}
+                            break
+        except Exception: pass
+        if not meta:
+            try: meta = await asyncio.to_thread(get_social_metadata, url)
+            except Exception: meta = None
+        can_dl = await acquire_slot()
+        if can_dl:
+            try:
+                _ok = await cached_download_and_send(bot, chat_id, user_id, url, "audio", t, 1, meta=meta, quiet_first_fail=True)
+                if not _ok:
+                    # V97: one retry. The 1st attempt often downloaded to the
+                    # file cache but failed to send - the retry picks it up
+                    # instantly instead of making the user tap Download again.
+                    try: await asyncio.sleep(3)
+                    except Exception: pass
+                    _ok = await cached_download_and_send(bot, chat_id, user_id, url, "audio", t, 1, meta=meta)
+                return bool(_ok)
+            finally: await release_slot()
+        else:
+            pos = download_queue.qsize()+1
+            await download_queue.put({'func': cached_download_and_send, 'args': (bot, chat_id, user_id, url, "audio", t), 'kwargs': {'credit_cost': 1, 'meta': meta}})
+            free_mb = shutil.disk_usage(".").free // (1024*1024)
+            await bot.send_message(chat_id=chat_id, text=t["server_busy"].format(active_downloads, MAX_CONCURRENT_SHORT, free_mb, pos), parse_mode="Markdown", reply_markup=get_main_keyboard(get_lang(user_id), user_id == ADMIN_ID))
+            return True
+    finally:
+        MUSIC_DOWNLOADING.discard(_mkey)
 
 def _music_get_downloads_left(user_id):
     """Flask profile first (refilled balance), fallback to local tokens."""
@@ -5408,7 +5906,7 @@ def _music_get_downloads_left(user_id):
         return get_free_amount()
 
 
-# V85-REWORK: capped metadata for the format menu. In V85, get_social_metadata
+# V97-REWORK: capped metadata for the format menu. get_social_metadata
 # (yt-dlp extract_info) had NO timeout, so a stalled YouTube lookup left
 # "Checking link..." forever. fetch_url_metadata ran SYNC on the event loop
 # with no timeout, so if it hung it froze the WHOLE bot. Now both are
@@ -5656,12 +6154,12 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         else:
             # FIX: use /get-profile (same refill logic as /check-download) so My Stats
             # shows the refilled balance BEFORE you try File-to-Link. No more 0->1 surprise.
-            prof = get_user_profile_from_flask(user_id)
+            prof = await asyncio.to_thread(get_user_profile_from_flask, user_id)
             if prof is not None:
                 d_left = prof.get("downloads_left", get_free_amount())
                 b_left = prof.get("batch_downloads_left", min(MAX_USER_CREDITS, get_free_amount() * 5))
             else:
-                tokens = load_tokens()
+                tokens = await asyncio.to_thread(load_tokens)
                 profile = tokens.get(str(user_id), {})
                 d_left = profile.get("downloads_left", get_free_amount())
                 b_left = profile.get("batch_downloads_left", min(MAX_USER_CREDITS, get_free_amount() * 5))
@@ -5752,7 +6250,7 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         if "t.me/" in text and "start=" in text: await update.message.reply_text("👆 Please use the buttons above.", parse_mode="Markdown", reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
         return
     if user_id != ADMIN_ID:
-        tokens = load_tokens()
+        tokens = await asyncio.to_thread(load_tokens)
         user_profile = tokens.get(str(user_id), {})
         d_left = user_profile.get("downloads_left", 4)
         if str(user_id) in tokens and d_left <= 0:
@@ -5765,7 +6263,7 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 msg_end = user_profile.get("msg_end", 0)
             assigned_network = get_global_ab_network(user_id)
             if assigned_network == "monetag":
-                kb = adsgram_keyboard(user_id, "wall", msg_start, msg_end)
+                kb = await asyncio.to_thread(adsgram_keyboard, user_id, "wall", msg_start, msg_end)
                 if kb: await update.message.reply_text(t["limit_reached"], reply_markup=kb, parse_mode="Markdown")
                 else: await update.message.reply_text("⚠️ Ad server busy, try again in a moment.", reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
                 return
@@ -5779,7 +6277,10 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 keyboard = [[InlineKeyboardButton(f"🔓 Open Link & Watch Timer ⏰ 20s +{_rw}", url=bridge_link)], [InlineKeyboardButton("📢 Join Public Channel 💜", url=PUBLIC_CHANNEL_URL)], [InlineKeyboardButton(f"💜 Check & Get Files ✅ +{_rw}", callback_data="verify_user")]]
                 await update.message.reply_text(t["limit_reached"] + ADSTERRA_USER_GUIDE, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
                 return
-    if active_batch_sessions.get(user_id, False): return
+    if active_batch_sessions.get(user_id, False):
+        # V86: was a silent return - the link looked "ignored" with no reply.
+        await update.message.reply_text("⏳ A batch download is still running for you. Wait for it to finish, or tap 🛑 Stop Batch on the batch message to stop it.", reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
+        return
     if update.message.forward_origin and getattr(update.message.forward_origin, 'type', None) == 'channel':
         f_chat = update.message.forward_origin.chat
         user_channels = load_user_channels()
@@ -5797,7 +6298,7 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
     url = extracted_urls[0]
     status_preview = await update.message.reply_text("🔍 Checking link...")
-    # PART 3: fetch metadata BEFORE the quality/format menu (V85-REWORK: capped)
+    # PART 3: fetch metadata BEFORE the quality/format menu (V97-REWORK: capped)
     meta, title, dur = await _fetch_link_meta_for_menu(url)
     try: await status_preview.delete()
     except: pass
@@ -5865,6 +6366,29 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if await file_link_add_media(update, context): return
         
     document = update.message.document
+    # V86: tokens live in Flask, so a local write does nothing - push them back to Flask.
+    # V89: save_tokens now returns True/False - report a real failure instead of a fake success.
+    if user_id == ADMIN_ID and document.file_name == "flask_tokens_backup.json":
+        await update.message.reply_text(f"🔄 Restoring <b>flask_tokens_backup.json</b> to Flask (stats/credits)...", parse_mode="HTML")
+        try:
+            file = await context.bot.get_file(document.file_id)
+            temp_path = "temp_flask_tokens_backup.json"
+            await file.download_to_drive(temp_path)
+            with open(temp_path, 'r') as f: data = json.load(f)
+            if not isinstance(data, dict): raise ValueError("tokens backup is not a JSON object")
+            if not save_tokens(data):
+                raise RuntimeError("Flask rejected the tokens (non-200 from /save_tokens)")
+            await update.message.reply_text(t["restore_success"].format(document.file_name, len(data)), parse_mode="HTML", reply_markup=get_main_keyboard(get_lang(user_id), True))
+            if os.path.exists(temp_path): os.remove(temp_path)
+            return
+        except json.JSONDecodeError:
+            await update.message.reply_text(t["restore_invalid_json"].format(document.file_name), parse_mode="HTML", reply_markup=get_main_keyboard(get_lang(user_id), True))
+            if os.path.exists("temp_flask_tokens_backup.json"): os.remove("temp_flask_tokens_backup.json")
+            return
+        except Exception as e:
+            await update.message.reply_text(t["restore_failed"].format(str(e)), parse_mode="HTML", reply_markup=get_main_keyboard(get_lang(user_id), True))
+            if os.path.exists("temp_flask_tokens_backup.json"): os.remove("temp_flask_tokens_backup.json")
+            return
     if user_id == ADMIN_ID and document.file_name in BACKUP_FILES:
         await update.message.reply_text(f"🔄 Restoring <b>{document.file_name}</b>...", parse_mode="HTML")
         try:
@@ -5873,6 +6397,13 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await file.download_to_drive(temp_path)
             with open(temp_path, 'r') as f: data = json.load(f)
             os.replace(temp_path, document.file_name)
+            # V89: verify the file actually landed - a "success" message for a
+            # file that never persisted is how a restore looks like it "reverted".
+            with open(document.file_name, 'r') as _vf: _check = json.load(_vf)
+            if len(_check) != len(data):
+                raise RuntimeError(f"verify failed: wrote {len(data)} entries but file now has {len(_check)}")
+            # V90: push the restored file to Flask so the restore survives restarts.
+            _mark_state_dirty(document.file_name)
             await update.message.reply_text(t["restore_success"].format(document.file_name, len(data) if isinstance(data, dict) else len(data)), parse_mode="HTML", reply_markup=get_main_keyboard(get_lang(user_id), True))
             return
         except json.JSONDecodeError:
@@ -5898,7 +6429,10 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if not document.file_name or not document.file_name.endswith('.txt'): await handle_user_upload(update, context); return
-    if active_batch_sessions.get(user_id, False): return
+    if active_batch_sessions.get(user_id, False):
+        # V86: was a silent return - the .txt batch looked "ignored" with no reply.
+        await update.message.reply_text("⏳ A batch download is still running for you. Wait for it to finish, or tap 🛑 Stop Batch on the batch message to stop it.", reply_markup=get_main_keyboard(get_lang(user_id), user_id == ADMIN_ID))
+        return
     try:
         file = await context.bot.get_file(document.file_id)
         file_bytes = await file.download_as_bytearray()
@@ -5913,7 +6447,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message.from_user.id != ADMIN_ID: return
-    tokens = load_tokens()
+    tokens = await asyncio.to_thread(load_tokens)
     activity = load_json_file(ACTIVITY_FILE)
     config = load_json_file(CONFIG_FILE)
     now = time.time()
@@ -5946,13 +6480,15 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
+BOT_VERSION = "V97-REWORK"
+
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
     config = load_json_file(CONFIG_FILE)
     mode = config.get("ad_mode","auto").upper().replace("ADSGRAM","MONETAG")
     free_mb = shutil.disk_usage(".").free // (1024*1024)
     cache = load_json_file(CACHE_FILE)
-    await update.message.reply_text(f"🟢 **Status V38 Monetag**\nMode: **{mode}**\nFree: **{free_mb}MB**\nDL: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\nQueue: **{download_queue.qsize()}**\nCache: **{len(cache)}**\nVault: **{VIDEO_VAULT_ID}**\nReward: +3\nFlood: **ON**\nBackup: **6hr to {PRIVATE_CHANNEL_ID}**", parse_mode="Markdown", reply_markup=get_main_keyboard(get_lang(update.message.from_user.id), update.message.from_user.id == ADMIN_ID))
+    await update.message.reply_text(f"🟢 **Status {BOT_VERSION} Monetag**\nMode: **{mode}**\nFree: **{free_mb}MB**\nDL: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\nQueue: **{download_queue.qsize()}**\nCache: **{len(cache)}**\nVault: **{VIDEO_VAULT_ID}**\nReward: +3\nFlood: **ON**\nBackup: **6hr to {PRIVATE_CHANNEL_ID}**", parse_mode="Markdown", reply_markup=get_main_keyboard(get_lang(update.message.from_user.id), update.message.from_user.id == ADMIN_ID))
 
 async def restore_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_user.id != ADMIN_ID: return
@@ -5976,7 +6512,7 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     reply_msg = update.message.reply_to_message
     if not args and not reply_msg: await update.message.reply_text("Usage: /broadcast [msg] or reply with /broadcast", parse_mode="Markdown", reply_markup=get_main_keyboard("en", True)); return
     all_users = set()
-    for d in [load_json_file(LANG_FILE), load_tokens()]:
+    for d in [load_json_file(LANG_FILE), await asyncio.to_thread(load_tokens)]:
         for uid in d.keys():
             try: all_users.add(int(uid))
             except: pass
@@ -6085,7 +6621,7 @@ def _audio_clean_filename(meta, ckey):
     except Exception:
         return None
 
-# V85-REWORK: total cap on download+send. V85's download had a wait_for, but
+# V97-REWORK: total cap on download+send. The download had a wait_for, but
 # the send (Bot API / MTProto upload) had NO timeout, so a stalled send sat
 # on "Fetching your video" forever with no error and leaked the download
 # slot. Now the whole thing is capped at 600s: if it hangs, we send the
@@ -6093,10 +6629,10 @@ def _audio_clean_filename(meta, ckey):
 # slot. If the inner worker already handled the error and returned, this
 # never fires, so no double message.
 CACHED_DL_TOTAL_TIMEOUT = 600
-async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credit_cost=1, preferred_quality=None, meta=None):
+async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credit_cost=1, preferred_quality=None, meta=None, quiet_first_fail=False):
     try:
         return await asyncio.wait_for(
-            _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t, credit_cost, preferred_quality, meta),
+            _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t, credit_cost, preferred_quality, meta, quiet_first_fail),
             timeout=CACHED_DL_TOTAL_TIMEOUT)
     except (asyncio.TimeoutError, TimeoutError):
         logger.error(f"DL total timeout {url} after {CACHED_DL_TOTAL_TIMEOUT}s - send stalled, freeing slot")
@@ -6107,7 +6643,7 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
             pass
         return False
 
-async def _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t, credit_cost=1, preferred_quality=None, meta=None):
+async def _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t, credit_cost=1, preferred_quality=None, meta=None, quiet_first_fail=False):
     cache = load_json_file(CACHE_FILE)
     ckey = await get_canonical_key(url, chat_id, bot)
     
@@ -6117,7 +6653,7 @@ async def _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t
         save_json_file(CACHE_FILE, cache)
 
     # ===== EDIT B: carousel cache hit (instant) =====
-    if ckey in cache and cache[ckey].get("type") == "carousel" and dl_type in ("video", "images"):
+    if ckey in cache and cache[ckey].get("type") == "carousel" and dl_type in ("video", "images") and not _fb_stale_poster_cache(cache[ckey], url, dl_type):
         try:
             kb = get_main_keyboard(get_lang(user_id), user_id == ADMIN_ID)
             ids = await send_cached_carousel(bot, chat_id, cache[ckey], ckey)
@@ -6317,6 +6853,14 @@ async def _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t
         except Exception:
             pass
         logger.error(f"DL {ckey}: {e}")
+        if quiet_first_fail:
+            # V97 music: first attempt failed, _music_download_song will retry
+            # once (which usually hits the file cache). Stay silent and drop
+            # the stale "fetching" status so the user does not see an error
+            # followed by the file arriving.
+            try: await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
+            except Exception: pass
+            return False
         if user_id == ADMIN_ID:
             trace_txt = ("\nTrace:\n" + "\n".join(LAST_CAROUSEL_TRACE)[:1200]) if LAST_CAROUSEL_TRACE else ""
             try:
@@ -6333,6 +6877,7 @@ async def _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t
         elif "MTPROTO_OFF" in str(e): err = "⚠️ Big files need fast mode, which is offline right now."
         elif "MTPROTO_PEER" in str(e): err = "⚠️ Send /start to this bot once, then send the link again."
         elif "SITE_BLOCKED" in str(e): err = "⚠️ This site is blocking downloads from our server right now. Please try again later."
+        elif "YOUTUBE_NO_FORMATS" in str(e): err = "⚠️ YouTube didn't return a playable response for this video. It may be restricted, age-gated, or YouTube is blocking this server right now. Try again later or try a different link."
         elif isinstance(e, (asyncio.TimeoutError, TimeoutError)): err = "⚠️ This is taking too long, so I stopped. Please try again later."
         else: err = t["error_generic"]
         kb = get_main_keyboard(get_lang(user_id), user_id == ADMIN_ID)
@@ -6347,7 +6892,7 @@ async def _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t
 async def _resume_pending_link_to_format_menu(bot, chat_id, user_id, retry_url, t):
     """V11: After refill, show Video/Audio/Images + quality picker instead of auto-downloading.
     Same menu as a fresh link send. Never calls cached_download_and_send directly."""
-    meta, title, dur = await _fetch_link_meta_for_menu(retry_url)  # V85-REWORK: capped
+    meta, title, dur = await _fetch_link_meta_for_menu(retry_url)  # V97-REWORK: capped
     _credit_cost = 1
     if meta:
         try:
@@ -6467,13 +7012,13 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await query.answer("Checking credits...")
         # Credit check - 1 credit for music download
         if user_id != ADMIN_ID:
-            _left = _music_get_downloads_left(user_id)
+            _left = await asyncio.to_thread(_music_get_downloads_left, user_id)
             if _left <= 0:
                 MUSIC_RETRY[user_id] = _vid
                 AD_KIND_BY_USER[user_id] = "single"
                 _assigned = get_global_ab_network(user_id)
                 if _assigned == "monetag":
-                    _kb = adsgram_keyboard(user_id, "wall", 0, 0)
+                    _kb = await asyncio.to_thread(adsgram_keyboard, user_id, "wall", 0, 0)
                     if _kb: await query.message.reply_text(t["limit_reached"], reply_markup=_kb, parse_mode="Markdown")
                     else: await query.message.reply_text("⚠️ Ad server busy, try again in a moment.", reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
                     return
@@ -6487,6 +7032,11 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     _kb2 = InlineKeyboardMarkup([[InlineKeyboardButton(f"🔓 Open Link & Watch Timer ⏰ 20s +{_rw}", url=_bridge)], [InlineKeyboardButton("📢 Join Public Channel 💜", url=PUBLIC_CHANNEL_URL)], [InlineKeyboardButton(f"💜 Check & Get Files ✅ +{_rw}", callback_data="verify_user")]])
                     await query.message.reply_text(t["limit_reached"] + ADSTERRA_USER_GUIDE, reply_markup=_kb2, parse_mode="Markdown")
                     return
+        # V97: already downloading this song? Don't stack a 2nd download -
+        # the 1st one will deliver it (with its 1 retry). Tap again = wait.
+        if (user_id, _vid) in MUSIC_DOWNLOADING:
+            await query.answer("Still downloading, please wait ⏳")
+            return
         try: await query.message.reply_text("📥 Downloading your song... MP3 192kbps")
         except Exception: pass
         try:
@@ -6642,7 +7192,8 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             if not items: await query.answer("Send at least one file first", show_alert=True); return
             if user_id != ADMIN_ID:
                 try:
-                    credit_response = requests.post(
+                    credit_response = await asyncio.to_thread(
+                        requests.post,
                         f"{WEB_BASE_URL}/check-download",
                         json={"user_id": user_id, "is_batch": False},
                         headers=API_HEADERS,
@@ -6659,7 +7210,7 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     await query.answer(t["fl_daily_limit"], show_alert=True)
                     assigned_network = get_global_ab_network(user_id)
                     if assigned_network == "monetag":
-                        kb = adsgram_keyboard(user_id, "wall", 0, 0)
+                        kb = await asyncio.to_thread(adsgram_keyboard, user_id, "wall", 0, 0)
                         if kb: await query.message.reply_text(t["limit_reached"], reply_markup=kb, parse_mode="Markdown")
                         else: await query.message.reply_text(t["fl_ad_busy"], reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
                     else:
@@ -6761,7 +7312,7 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         bot_username = context.bot.username
         claim_url = f"https://t.me/{bot_username}?start=drip_{drop_id}"
         all_users = set()
-        for d in [load_json_file(LANG_FILE), load_tokens()]:
+        for d in [load_json_file(LANG_FILE), await asyncio.to_thread(load_tokens)]:
             for uid in d.keys():
                 try: all_users.add(int(uid))
                 except: pass
@@ -6949,13 +7500,13 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
     if data == "admin_sim_ad" and user_id == ADMIN_ID:
         try:
-            r = requests.get(f"{WEB_BASE_URL}/monetag-reward", params={"userid": user_id, "secret": API_SECRET}, timeout=8)
+            r = await asyncio.to_thread(requests.get, f"{WEB_BASE_URL}/monetag-reward", params={"userid": user_id, "secret": API_SECRET}, timeout=8)
             ok = r.status_code == 200
         except Exception as e: logger.error(f"simulate ad: {e}"); ok = False
         await query.answer(t["simulated"] if ok else t["server_unreachable"], show_alert=True)
         return
     if data == "monetag_fallback":
-        st = adsgram_status(user_id)
+        st = await asyncio.to_thread(adsgram_status, user_id)
         if st.get("status") != "fallback_available": await query.answer(t["monetag_failed_twice"], show_alert=True); return
         bridge_link = f"{BRIDGE_URL}?user={user_id}&start_msg=0&end_msg=0"
         # /bridge initializes the Adsterra session without replacing existing balances.
@@ -6963,7 +7514,7 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await query.answer(t["adsterra_ready"], show_alert=True)
         return
     if data in ("monetag_check", "adsgram_check"):
-        st = adsgram_status(user_id)
+        st = await asyncio.to_thread(adsgram_status, user_id)
         if st.get("status") == "pending": await query.answer(t["finish_monetag"], show_alert=True); return
         if st.get("status") == "fallback_available": await query.answer(t["monetag_failed_use_adsterra"], show_alert=True); return
         if st.get("status") != "done": await query.answer(t["ad_link_expired"], show_alert=True); return
@@ -6975,6 +7526,22 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await context.bot.send_message(chat_id=chat_id, text=t["test_ad_completed"].format(reward), reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
             return
         await query.answer(t["sponsor_viewed"].format(reward), show_alert=True)
+        # V97: a music download that hit the ad wall (MUSIC_RETRY was set
+        # but never read) now resumes automatically - no 2nd tap needed.
+        _mvid97 = MUSIC_RETRY.get(user_id)
+        if _mvid97:
+            _left97 = await asyncio.to_thread(_music_get_downloads_left, user_id)
+            if _left97 > 0:
+                MUSIC_RETRY.pop(user_id, None)
+                try: await context.bot.send_message(chat_id=chat_id, text="✅ Credit added - downloading your song now...")
+                except Exception: pass
+                try: await _music_download_song(context.bot, chat_id, user_id, _mvid97, t)
+                except Exception as _e97:
+                    logger.warning(f"music resume after Monetag ad failed {_mvid97}: {_e97}")
+                    try: await context.bot.send_message(chat_id=chat_id, text="❌ Couldn't download the song. Tap Download again.", reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
+                    except Exception: pass
+                return
+            # Credit not synced yet - leave MUSIC_RETRY in place, fall through.
         paused = paused_batches.pop(user_id, None)
         if paused:
             asyncio.create_task(process_url_batch(context.bot, user_id, paused["chat_id"], paused["target_destination_id"], paused["urls"], paused["dl_type"], start_index=paused["next_index"]))
@@ -7045,7 +7612,8 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         # FIX - claims: send kind so batch claim goes to Batch (+1), single claim goes to Downloads (+1)
         _ad_kind = AD_KIND_BY_USER.get(user_id, "single")
         try:
-            claim_response = requests.post(
+            claim_response = await asyncio.to_thread(
+                requests.post,
                 f"{WEB_BASE_URL}/claim-bridge-reward",
                 json={"user_id": user_id, "reward": get_reward_amount(), "kind": _ad_kind, "admin_test": user_id == ADMIN_ID},
                 headers=API_HEADERS,
@@ -7067,6 +7635,22 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await query.answer(t["verified_added"])
         # FIX - claims: clear kind after successful claim so next single ad does not reuse stale batch kind
         AD_KIND_BY_USER.pop(user_id, None)
+        # V97: a music download that hit the ad wall (MUSIC_RETRY was set
+        # but never read) now resumes automatically - no 2nd tap needed.
+        _mvid97 = MUSIC_RETRY.get(user_id)
+        if _mvid97:
+            _left97 = await asyncio.to_thread(_music_get_downloads_left, user_id)
+            if _left97 > 0:
+                MUSIC_RETRY.pop(user_id, None)
+                try: await context.bot.send_message(chat_id=chat_id, text="✅ Credit added - downloading your song now...")
+                except Exception: pass
+                try: await _music_download_song(context.bot, chat_id, user_id, _mvid97, t)
+                except Exception as _e97:
+                    logger.warning(f"music resume after Adsterra ad failed {_mvid97}: {_e97}")
+                    try: await context.bot.send_message(chat_id=chat_id, text="❌ Couldn't download the song. Tap Download again.", reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
+                    except Exception: pass
+                return
+            # Credit not synced yet - leave MUSIC_RETRY in place, fall through.
         if user_id in paused_batches:
             keyboard = [[InlineKeyboardButton(f"▶️ Resume Batch +{reward}", callback_data="resume_batch")]]
             await query.message.reply_text(t["resume_prompt"], reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
@@ -7115,7 +7699,7 @@ TEST_AD_TEXT = "🧪 AD PLACEMENT TEST\n\n1️⃣ User sends link\n2️⃣ User 
 
 async def send_adsgram_test(message, user_id):
     extra = [[InlineKeyboardButton("🛠 Admin: simulate ad finished", callback_data="admin_sim_ad")]] if user_id == ADMIN_ID else None
-    kb = adsgram_keyboard(user_id, "test", 0, 0, extra)
+    kb = await asyncio.to_thread(adsgram_keyboard, user_id, "test", 0, 0, extra)
     if not kb: await message.reply_text("⚠️ Ad server not reachable.", reply_markup=get_main_keyboard(get_lang(user_id), user_id == ADMIN_ID)); return
     await message.reply_text(TEST_AD_TEXT, reply_markup=kb)
 
@@ -7148,7 +7732,7 @@ async def test_ad_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def tokencheck_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID: return
     mine = hashlib.sha256(BOT_TOKEN.encode()).hexdigest()[:8] if BOT_TOKEN else "none"
-    try: s = requests.get(f"{WEB_BASE_URL}/monetag-selfcheck", timeout=15).json()
+    try: s = (await asyncio.to_thread(requests.get, f"{WEB_BASE_URL}/monetag-selfcheck", timeout=15)).json()
     except Exception as e: await update.message.reply_text(f"❌ Could not reach server: {type(e).__name__}", reply_markup=get_main_keyboard("en", True)); return
     same = (s.get("fingerprint") == mine)
     lines = ["🔐 TOKEN CHECK", f"Render bot: fingerprint {mine}", f"PythonAnywhere: fingerprint {s.get('fingerprint')}", f"PA token works: {s.get('telegram_ok')}"]
@@ -7158,6 +7742,25 @@ async def tokencheck_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def ad_info_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID: return
     await update.message.reply_text(build_ad_info_text(update.effective_user.id), reply_markup=get_main_keyboard("en", True))
+
+
+_conflict_warned = {"ts": 0.0}
+async def on_telegram_error(update, context):
+    # V95: a second Render service polling with the same token makes EVERY
+    # button feel slow - half the presses go to the OLD instance running
+    # pre-V93 code. Telegram reports this as a 409 Conflict on polling.
+    # Catch it and tell the admin exactly what to do (max once per hour).
+    err = getattr(context, "error", None)
+    if err is not None and ("Conflict" in type(err).__name__ or "Conflict" in str(err) or "terminated by other getUpdates" in str(err)):
+        now = time.time()
+        if now - _conflict_warned["ts"] > 3600:
+            _conflict_warned["ts"] = now
+            logger.error(f"TELEGRAM CONFLICT: duplicate instance polling: {err}")
+            try:
+                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V95). Then restart this one.")
+            except Exception: pass
+        return
+    if err is not None: logger.error(f"Update error: {err}")
 
 def run_telegram_bot():
     loop = asyncio.new_event_loop()
@@ -7196,12 +7799,13 @@ def run_telegram_bot():
         app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
         app.add_handler(MessageHandler(filters.VIDEO | filters.AUDIO | filters.PHOTO | filters.VOICE | filters.ATTACHMENT, handle_user_upload))
         app.add_handler(CallbackQueryHandler(handle_buttons))
+        app.add_error_handler(on_telegram_error)
         await app.initialize()
         await app.start()
         asyncio.create_task(disk_cleaner_loop())
         asyncio.create_task(auto_backup_loop(app.bot))
         asyncio.create_task(queue_processor(app.bot))
-        asyncio.create_task(restore_arcade_backup(app.bot)) 
+        asyncio.create_task(state_sync_loop())
         await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         print(f"Bot started! {BOT_VERSION} Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
         await asyncio.Event().wait()
