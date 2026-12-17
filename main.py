@@ -6485,7 +6485,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V97-FIX"
+BOT_VERSION = "V97-FIX2"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
@@ -6626,7 +6626,30 @@ def _audio_clean_filename(meta, ckey):
     except Exception:
         return None
 
+# V97-FIX2: total cap on download+send. The inner worker's download has a
+# 420s wait_for, but the send (Bot API upload / MTProto upload) had NO
+# timeout, so a stalled send sat on "Fetching your video" forever with no
+# error and leaked the download slot (caller's finally: release_slot()
+# never ran). Now the whole thing is capped at 600s: if it hangs, we send
+# the timeout error here and return False, and the caller's finally frees
+# the slot. If the inner worker already handled the error and returned,
+# this never fires, so no double message.
+CACHED_DL_TOTAL_TIMEOUT = 600
 async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credit_cost=1, preferred_quality=None, meta=None, quiet_first_fail=False):
+    try:
+        return await asyncio.wait_for(
+            _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t, credit_cost, preferred_quality, meta, quiet_first_fail),
+            timeout=CACHED_DL_TOTAL_TIMEOUT)
+    except (asyncio.TimeoutError, TimeoutError):
+        logger.error(f"DL total timeout {url} after {CACHED_DL_TOTAL_TIMEOUT}s - send stalled, freeing slot")
+        try:
+            kb = get_main_keyboard(get_lang(user_id), user_id == ADMIN_ID)
+            await bot.send_message(chat_id=chat_id, text="⚠️ This is taking too long, so I stopped. Please try again later.", reply_markup=kb)
+        except Exception:
+            pass
+        return False
+
+async def _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t, credit_cost=1, preferred_quality=None, meta=None, quiet_first_fail=False):
     cache = load_json_file(CACHE_FILE)
     ckey = await get_canonical_key(url, chat_id, bot)
     
@@ -7846,6 +7869,9 @@ try:
 except ValueError: API_ID = 0
 API_HASH = os.getenv("API_HASH", "").strip()
 BOT_API_LIMIT_BYTES = 49 * 1024 * 1024
+# V97-FIX2: hard cap on the WHOLE download+send for one link (download has
+# its own 420s, but the send had NO timeout - a stalled Bot API / MTProto
+# upload left "Fetching your video" forever, no error, and leaked the slot).
 MTPROTO = {"client": None, "loop": None, "ready": threading.Event(), "no_parse": None}
 
 def mtproto_limit_mb():
