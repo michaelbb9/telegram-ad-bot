@@ -189,7 +189,7 @@ def _yt_proxy():
     except Exception:
         return None
 
-def _yt_ydl_opts_for_youtube(base_opts=None):
+def _yt_ydl_opts_for_youtube(base_opts=None, use_proxy=True):
     """V51: Search proved datacenter IP is root cause, not cookies/PO token.
     Two fixes we never tried:
     1) web_embedded + tv + android_vr clients need NO PO token (per yt-dlp PO Token Guide: web/mweb/tv_simply need GVS token, tv/web_embedded/android_vr don't).
@@ -206,13 +206,17 @@ def _yt_ydl_opts_for_youtube(base_opts=None):
         "extractor_args": {"youtube": {"player_client": ["web_embedded", "tv", "android_vr", "web", "mweb", "ios", "android"], "po_token": ["auto"]}},
         "quiet": True, "no_warnings": True, "socket_timeout": 30,
     })
-    # V51: WARP proxy for yt-dlp (if available) - fixes datacenter IP block
-    try:
-        _proxy = _yt_proxy()
-        if _proxy:
-            o["proxy"] = _proxy
-    except Exception:
-        pass
+    # V97-YT: proxy is opt-out. Metadata tries DIRECT first (use_proxy=False)
+    # so a dead WARP proxy cannot hang YouTube-only metadata. Downloads keep
+    # the old default (use_proxy=True) - unchanged.
+    if use_proxy:
+        # V51: WARP proxy for yt-dlp (if available) - fixes datacenter IP block
+        try:
+            _proxy = _yt_proxy()
+            if _proxy:
+                o["proxy"] = _proxy
+        except Exception:
+            pass
     return o
 
 BOT_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
@@ -2073,14 +2077,37 @@ def get_social_metadata(link):
         # V76: YouTube ONLY uses V51 opts. Everything else uses V35 plain opts exactly as before.
         _is_yt76 = ("youtube.com" in (link or "").lower() or "youtu.be" in (link or "").lower())
         if _is_yt76:
-            ydl_meta_opts = _yt_ydl_opts_for_youtube({"skip_download": True, "noplaylist": True})
+            # V97-YT: WARP is YouTube-only, so a dead/stuck WARP proxy hangs
+            # ONLY YouTube metadata (other platforms never touch the proxy).
+            # Try DIRECT first (no proxy): works if the datacenter block has
+            # lifted, and avoids a dead proxy entirely. WARP is the fallback
+            # if direct fails. socket_timeout bounds each attempt so a hung
+            # proxy raises instead of freezing.
+            info = None
             try:
-                if os.path.exists("cookies.txt"): ydl_meta_opts["cookiefile"] = "cookies.txt"
-            except Exception: pass
+                _direct_opts = _yt_ydl_opts_for_youtube({"skip_download": True, "noplaylist": True}, use_proxy=False)
+                _direct_opts["socket_timeout"] = 15
+                try:
+                    if os.path.exists("cookies.txt"): _direct_opts["cookiefile"] = "cookies.txt"
+                except Exception: pass
+                with yt_dlp.YoutubeDL(_direct_opts) as ydl:
+                    info = ydl.extract_info(link, download=False)
+            except Exception:
+                info = None
+            if not info:
+                try:
+                    _warp_opts = _yt_ydl_opts_for_youtube({"skip_download": True, "noplaylist": True}, use_proxy=True)
+                    try:
+                        if os.path.exists("cookies.txt"): _warp_opts["cookiefile"] = "cookies.txt"
+                    except Exception: pass
+                    with yt_dlp.YoutubeDL(_warp_opts) as ydl:
+                        info = ydl.extract_info(link, download=False)
+                except Exception:
+                    info = None
         else:
             ydl_meta_opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True}
-        with yt_dlp.YoutubeDL(ydl_meta_opts) as ydl:
-            info = ydl.extract_info(link, download=False)
+            with yt_dlp.YoutubeDL(ydl_meta_opts) as ydl:
+                info = ydl.extract_info(link, download=False)
         if not info:
             return None
         if isinstance(info, dict) and info.get("entries"):
@@ -5906,12 +5933,12 @@ def _music_get_downloads_left(user_id):
         return get_free_amount()
 
 
-# V97-REWORK: capped metadata for the format menu. get_social_metadata
-# (yt-dlp extract_info) had NO timeout, so a stalled YouTube lookup left
-# "Checking link..." forever. fetch_url_metadata ran SYNC on the event loop
-# with no timeout, so if it hung it froze the WHOLE bot. Now both are
-# threaded + capped; on timeout we return meta=None and the caller shows the
-# format menu with a fallback title instead of hanging.
+# V97-YT: capped metadata for the format menu. get_social_metadata had NO
+# timeout, so a stalled YouTube lookup left "Checking link..." forever.
+# fetch_url_metadata ran SYNC on the event loop with no timeout, so if it
+# hung it froze the WHOLE bot. Both are now threaded + capped; on timeout
+# we return meta=None and the caller shows the format menu with a fallback
+# title instead of hanging.
 META_FETCH_TIMEOUT = 60
 META_FALLBACK_TIMEOUT = 30
 async def _fetch_link_meta_for_menu(url):
@@ -6298,7 +6325,7 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
     url = extracted_urls[0]
     status_preview = await update.message.reply_text("🔍 Checking link...")
-    # PART 3: fetch metadata BEFORE the quality/format menu (V97-REWORK: capped)
+    # PART 3: fetch metadata BEFORE the quality/format menu (V97-YT: capped)
     meta, title, dur = await _fetch_link_meta_for_menu(url)
     try: await status_preview.delete()
     except: pass
@@ -6480,7 +6507,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V97-REWORK"
+BOT_VERSION = "V97-YT"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
@@ -6621,13 +6648,11 @@ def _audio_clean_filename(meta, ckey):
     except Exception:
         return None
 
-# V97-REWORK: total cap on download+send. The download had a wait_for, but
-# the send (Bot API / MTProto upload) had NO timeout, so a stalled send sat
-# on "Fetching your video" forever with no error and leaked the download
-# slot. Now the whole thing is capped at 600s: if it hangs, we send the
-# timeout error here and return False, and the caller's finally frees the
-# slot. If the inner worker already handled the error and returned, this
-# never fires, so no double message.
+# V97-YT: total cap on download+send. The download had a wait_for, but the
+# send (Bot API / MTProto upload) had NO timeout, so a stalled send sat on
+# "Fetching your video" forever with no error and leaked the download slot.
+# Now the whole thing is capped at 600s: if it hangs, we send the timeout
+# error here and return False, and the caller's finally frees the slot.
 CACHED_DL_TOTAL_TIMEOUT = 600
 async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credit_cost=1, preferred_quality=None, meta=None, quiet_first_fail=False):
     try:
@@ -6892,7 +6917,7 @@ async def _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t
 async def _resume_pending_link_to_format_menu(bot, chat_id, user_id, retry_url, t):
     """V11: After refill, show Video/Audio/Images + quality picker instead of auto-downloading.
     Same menu as a fresh link send. Never calls cached_download_and_send directly."""
-    meta, title, dur = await _fetch_link_meta_for_menu(retry_url)  # V97-REWORK: capped
+    meta, title, dur = await _fetch_link_meta_for_menu(retry_url)  # V97-YT: capped
     _credit_cost = 1
     if meta:
         try:
