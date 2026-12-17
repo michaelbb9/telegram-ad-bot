@@ -1,4 +1,8 @@
 # ============================================================
+# BOT V98-YT - YOUTUBE LINK ONLY. TikTok/FB/IG/Music/X/carousel code untouched (shared helpers keep old defaults; new behaviour is gated by yt_link=True / YouTube URL checks).
+# Metadata card format is UNCHANGED (format_social_metadata untouched). Full metadata first, oEmbed title/channel only if yt-dlp metadata fails, card still sent after success AND failure.
+# Fixes: bounded WARP wait + dead-proxy bypass, bounded metadata (no 2nd fetch_url_metadata), metadata survives fmt/qsel/restart, max 4 video / 3 audio attempts with timeouts+deadline, unique output files, background Checking/download so sequential Telegram updates are not blocked.
+# ============================================================
 # BOT V97 - FROM V96 + X MIXED CAROUSEL (fxtwitter) + MUSIC DOUBLE-TAP FIX (V84 IG was yt-dlp -> gallery-dl -> Instaloader only; carousels failed. V85 adds V73 Polaris GraphQL FIRST: /api/graphql + /api/v1/media/info + /graphql/query, curl_cffi chrome + WARP + csrftoken/LSD, carousel_media in order. Instaloader stays as fallback. FB/TikTok/YouTube/Music untouched)
 # STOP PATCHING V74/V75. This file is V35 exact, except for ONE isolated change:
 #  - YouTube ONLY: V51 method (web_embedded + WARP + impersonate), with DIRECT fallback if WARP fails.
@@ -189,7 +193,7 @@ def _yt_proxy():
     except Exception:
         return None
 
-def _yt_ydl_opts_for_youtube(base_opts=None, use_proxy=True):
+def _yt_ydl_opts_for_youtube(base_opts=None):
     """V51: Search proved datacenter IP is root cause, not cookies/PO token.
     Two fixes we never tried:
     1) web_embedded + tv + android_vr clients need NO PO token (per yt-dlp PO Token Guide: web/mweb/tv_simply need GVS token, tv/web_embedded/android_vr don't).
@@ -204,20 +208,618 @@ def _yt_ydl_opts_for_youtube(base_opts=None, use_proxy=True):
     # impersonate: STILL OFF - impersonate=chrome + curl_cffi is what asserted with empty message.
     o.update({
         "extractor_args": {"youtube": {"player_client": ["web_embedded", "tv", "android_vr", "web", "mweb", "ios", "android"], "po_token": ["auto"]}},
-        "quiet": True, "no_warnings": True, "socket_timeout": 30,
+        "quiet": True, "no_warnings": True,
     })
-    # V97-YT: proxy is opt-out. Metadata tries DIRECT first (use_proxy=False)
-    # so a dead WARP proxy cannot hang YouTube-only metadata. Downloads keep
-    # the old default (use_proxy=True) - unchanged.
-    if use_proxy:
-        # V51: WARP proxy for yt-dlp (if available) - fixes datacenter IP block
-        try:
-            _proxy = _yt_proxy()
-            if _proxy:
-                o["proxy"] = _proxy
-        except Exception:
-            pass
+    # V51: WARP proxy for yt-dlp (if available) - fixes datacenter IP block
+    try:
+        _proxy = _yt_proxy()
+        if _proxy:
+            o["proxy"] = _proxy
+    except Exception:
+        pass
     return o
+
+# ============================================================
+# V98-YT: YOUTUBE LINK ONLY helpers.
+# Do NOT use these for TikTok/FB/IG/Music/X. Shared functions only enter
+# this code when yt_link=True (single/batch YouTube link) or a YouTube-only
+# branch. Music keeps old opts/audio branch exactly (yt_link defaults False).
+# format_social_metadata is untouched: same metadata card as before.
+# ============================================================
+_YT_LINK_VERSION = "V98-YT"
+_YT_META_CACHE = {}
+_YT_META_LOCK = threading.Lock()
+_YT_META_INFLIGHT = {}
+_YT_PROXY_LOCK = threading.Lock()
+_YT_PROXY_STATE = {"proxy": None, "ok_until": 0.0, "fail_until": 0.0, "future": None, "start_fail_until": 0.0}
+_YT_WARP_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="yt-warp")
+_YT_META_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix="yt-meta")
+_YT_DL_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix="yt-dl")
+_YT_MENU_INFLIGHT = set()
+_YT_DL_INFLIGHT = set()
+_YT_INFLIGHT_LOCK = threading.Lock()
+try:
+    logger.info(f"[V98-YT] loaded, yt-dlp={getattr(getattr(yt_dlp, 'version', None), '__version__', 'unknown')}, deno={shutil.which('deno')}")
+except Exception:
+    pass
+
+def _yt_is_youtube_url(url):
+    try:
+        from urllib.parse import urlparse
+        host = (urlparse(str(url or "").strip()).hostname or "").lower()
+        return (host == "youtu.be" or host.endswith(".youtu.be") or
+                host == "youtube.com" or host.endswith(".youtube.com") or
+                host == "youtube-nocookie.com" or host.endswith(".youtube-nocookie.com"))
+    except Exception:
+        return False
+
+def _yt_video_id(url):
+    """Video ID for watch/shorts/live/embed/v/youtu.be/music. Clip/post/playlist IDs are NOT video IDs."""
+    try:
+        from urllib.parse import urlparse, parse_qs
+        u = urlparse(str(url or "").strip().rstrip(').,]}>'))
+        host = (u.hostname or "").lower()
+        cand = ""
+        if host == "youtu.be" or host.endswith(".youtu.be"):
+            cand = (u.path or "").strip("/").split("/")[0]
+        elif (u.path or "").rstrip("/") == "/watch":
+            cand = (parse_qs(u.query).get("v") or [""])[0]
+        else:
+            m = re.search(r"/(?:shorts|live|embed|v)/([A-Za-z0-9_-]{11})(?:[/?#]|$)", u.path or "")
+            cand = m.group(1) if m else ""
+        return cand if re.fullmatch(r"[A-Za-z0-9_-]{11}", cand or "") else None
+    except Exception:
+        return None
+
+def _yt_canonical_url(url):
+    vid = _yt_video_id(url)
+    if vid:
+        return f"https://www.youtube.com/watch?v={vid}"
+    return str(url or "").strip().rstrip(').,]}>')
+
+def _yt_meta_key(url_or_key):
+    s = str(url_or_key or "")
+    if re.fullmatch(r"yt_[A-Za-z0-9_-]{11}", s):
+        return s
+    vid = _yt_video_id(s)
+    return f"yt_{vid}" if vid else None
+
+def _yt_user_proxy():
+    try:
+        return (os.getenv("YTDLP_PROXY", "") or os.getenv("YT_PROXY", "") or "").strip() or None
+    except Exception:
+        return None
+
+def _yt_proxy_checked(proxy):
+    """Health-check once, cache OK/dead 120s. Dead WARP is bypassed for YouTube links instead of hanging every attempt."""
+    if not proxy:
+        return None
+    with _YT_PROXY_LOCK:
+        now = time.time()
+        if _YT_PROXY_STATE.get("proxy") == proxy and now < _YT_PROXY_STATE.get("ok_until", 0):
+            return proxy
+        if _YT_PROXY_STATE.get("proxy") == proxy and now < _YT_PROXY_STATE.get("fail_until", 0):
+            return None
+        ok = False
+        try:
+            r = requests.get("https://www.cloudflare.com/cdn-cgi/trace", proxies={"http": proxy, "https": proxy}, timeout=4)
+            ok = (r.status_code == 200)
+        except Exception as e:
+            logger.warning(f"[V98-YT] proxy health check failed, bypassing proxy for YouTube link: {e}")
+        _YT_PROXY_STATE["proxy"] = proxy
+        if ok:
+            _YT_PROXY_STATE["ok_until"] = now + 120
+            _YT_PROXY_STATE["fail_until"] = 0.0
+            return proxy
+        _YT_PROXY_STATE["ok_until"] = 0.0
+        _YT_PROXY_STATE["fail_until"] = now + 120
+        return None
+
+def _yt_preferred_proxy(wait_sec=4):
+    """Healthy user proxy / running WARP, else start WARP in background and wait only wait_sec.
+    _ensure_warp is unchanged; only the YouTube-link caller stops waiting forever."""
+    try:
+        cand = _yt_user_proxy() or _WARP_PROXY
+        if cand:
+            return _yt_proxy_checked(cand)
+        if os.getenv("ENABLE_WARP", "1").strip() not in ("1", "true", "yes", "on"):
+            return None
+        with _YT_PROXY_LOCK:
+            if time.time() < _YT_PROXY_STATE.get("start_fail_until", 0):
+                return None
+            fut = _YT_PROXY_STATE.get("future")
+            if fut is None or fut.done():
+                fut = _YT_WARP_EXECUTOR.submit(_ensure_warp)
+                _YT_PROXY_STATE["future"] = fut
+        try:
+            proxy = fut.result(timeout=max(0.1, float(wait_sec)))
+        except Exception:
+            logger.info("[V98-YT] WARP still starting in background, trying YouTube direct first")
+            return None
+        if not proxy:
+            with _YT_PROXY_LOCK:
+                _YT_PROXY_STATE["start_fail_until"] = time.time() + 300
+            return None
+        return _yt_proxy_checked(proxy)
+    except Exception:
+        return None
+
+def _yt_js_runtime_opts():
+    try:
+        base = os.path.dirname(os.path.abspath(__file__))
+        for name, paths in (
+            ("deno", [shutil.which("deno"), os.path.join(base, ".deno", "bin", "deno"), os.path.expanduser("~/.deno/bin/deno")]),
+            ("node", [shutil.which("node")]),
+            ("bun", [shutil.which("bun"), os.path.expanduser("~/.bun/bin/bun")]),
+            ("quickjs", [shutil.which("quickjs"), shutil.which("qjs")]),
+        ):
+            for pp in paths:
+                if pp and os.path.isfile(pp):
+                    return {name: {"path": pp}}
+    except Exception:
+        pass
+    return {}
+
+def _yt_link_opts(proxy=None, clients=None, socket_timeout=15, progress_hook=None):
+    opts = {
+        "quiet": True, "no_warnings": True, "noplaylist": True,
+        "socket_timeout": socket_timeout,
+        "retries": 2, "fragment_retries": 2, "extractor_retries": 1, "file_access_retries": 1,
+        "concurrent_fragment_downloads": 3,
+        "http_headers": {"User-Agent": "Mozilla/5.0"},
+        "extractor_args": {"youtube": {"player_client": list(clients or ["android_vr", "web_embedded", "tv"]), "po_token": ["auto"]}},
+    }
+    if proxy:
+        opts["proxy"] = proxy
+    runtimes = _yt_js_runtime_opts()
+    if runtimes:
+        opts["js_runtimes"] = runtimes
+        opts["remote_components"] = {"ejs:github"}
+    if progress_hook:
+        opts["progress_hooks"] = [progress_hook]
+    return opts
+
+def _yt_cookie_copy():
+    """Per-attempt copy: yt-dlp rewrites cookie file on close, concurrent attempts must not share cookies.txt."""
+    try:
+        if os.path.isfile("cookies.txt") and os.path.getsize("cookies.txt") > 0:
+            os.makedirs("downloads", exist_ok=True)
+            dest = os.path.join("downloads", f"yt_cookies_{uuid.uuid4().hex[:10]}.txt")
+            shutil.copyfile("cookies.txt", dest)
+            return dest
+    except Exception:
+        pass
+    return None
+
+def _yt_has_cookies():
+    try:
+        return os.path.isfile("cookies.txt") and os.path.getsize("cookies.txt") > 0
+    except Exception:
+        return False
+
+_YT_PERMANENT = ("private video", "video unavailable", "this video is unavailable", "removed by the uploader",
+                 "account associated with this video has been terminated", "not available in your country",
+                 "blocked it in your country", "live event will begin", "premieres in",
+                 "this live stream recording is not available", "unsupported url")
+_YT_AGE_OR_MEMBER = ("age-restricted", "sign in to confirm your age", "members-only", "join this channel")
+_YT_BLOCKED = ("not a bot", "sign in to confirm", "429", "403", "forbidden", "failed to extract",
+               "player response", "no video formats", "unable to download", "requested format")
+
+def _yt_err_has(err, needles):
+    m = str(err or "").lower()
+    return any(s in m for s in needles)
+
+def _yt_meta_from_info(info):
+    """Same fields as get_social_metadata, so the metadata card is identical."""
+    try:
+        if not info or not isinstance(info, dict):
+            return None
+        if info.get("entries"):
+            entries = [e for e in info["entries"] if e]
+            if entries:
+                info = entries[0]
+        if not isinstance(info, dict) or not info.get("title"):
+            return None
+        size = info.get("filesize_approx") or info.get("filesize") or 0
+        if not size:
+            try:
+                cand = [f.get("filesize_approx") or f.get("filesize") or 0 for f in (info.get("formats") or [])]
+                size = max(cand) if cand else 0
+            except Exception:
+                size = 0
+        return {
+            "title": info.get("title", "N/A") or "N/A",
+            "poster": info.get("uploader") or info.get("uploader_id") or info.get("channel") or "N/A",
+            "views": info.get("view_count", "N/A"),
+            "likes": info.get("like_count", "N/A"),
+            "comments": info.get("comment_count", "N/A"),
+            "desc": (info.get("description") or "Preview only")[:600],
+            "duration_sec": int(info.get("duration") or 0),
+            "platform": info.get("extractor_key") or info.get("extractor") or "Youtube",
+            "est_size_mb": float(size) / (1024 * 1024) if size else 0.0,
+            "filesize_approx": int(size or 0),
+            "_yt_partial": False, "_yt_ts": time.time(),
+        }
+    except Exception:
+        return None
+
+def _yt_cached_meta(url):
+    vid = _yt_video_id(url)
+    if not vid:
+        return None
+    with _YT_META_LOCK:
+        item = _YT_META_CACHE.get(vid)
+        if not item:
+            return None
+        ts, meta = item
+        ttl = 600 if (meta or {}).get("_yt_partial") else 6 * 3600
+        if time.time() - ts > ttl:
+            _YT_META_CACHE.pop(vid, None)
+            return None
+        return meta
+
+def _yt_cache_meta(url, meta):
+    vid = _yt_video_id(url)
+    if vid and meta:
+        with _YT_META_LOCK:
+            old = _YT_META_CACHE.get(vid)
+            if old and not (old[1] or {}).get("_yt_partial") and meta.get("_yt_partial"):
+                return old[1]
+            _YT_META_CACHE[vid] = (time.time(), meta)
+    return meta
+
+def _yt_store_pending_meta(url, meta, credit_cost=None):
+    """Persist metadata under yt_VIDEOID, the exact key fmt_/qsel_ buttons carry."""
+    try:
+        key = _yt_meta_key(url)
+        if not key:
+            return
+        if meta:
+            PENDING_META[key] = meta
+            yt_keys = [k for k in PENDING_META if str(k).startswith("yt_")]
+            if len(yt_keys) > 200:
+                yt_keys.sort(key=lambda k: float((PENDING_META.get(k) or {}).get("_yt_ts") or 0))
+                for k in yt_keys[:-200]:
+                    PENDING_META.pop(k, None)
+                    PENDING_CREDIT_COST.pop(k, None)
+        if credit_cost is not None:
+            PENDING_CREDIT_COST[key] = credit_cost
+        _save_pending_file()
+    except Exception:
+        pass
+
+def _yt_load_pending_meta(url_or_key):
+    try:
+        key = _yt_meta_key(url_or_key)
+        if not key:
+            return None, 1
+        meta = PENDING_META.get(key)
+        cost = PENDING_CREDIT_COST.get(key, 1)
+        if meta is None:
+            _load_pending_file()
+            meta = PENDING_META.get(key)
+            cost = PENDING_CREDIT_COST.get(key, cost)
+        if meta is None:
+            meta = _yt_cached_meta(f"https://www.youtube.com/watch?v={key[3:]}")
+        return meta, cost
+    except Exception:
+        return None, 1
+
+def _yt_oembed_meta(url, proxy=None):
+    """Last-resort metadata so card still appears: title + channel, rest N/A."""
+    vid = _yt_video_id(url)
+    if not vid:
+        return None
+    try:
+        proxies = {"http": proxy, "https": proxy} if proxy else None
+        r = requests.get("https://www.youtube.com/oembed", params={"url": _yt_canonical_url(url), "format": "json"},
+                         headers={"User-Agent": "Mozilla/5.0"}, proxies=proxies, timeout=6)
+        if r.status_code != 200:
+            return None
+        d = r.json()
+        if not d.get("title"):
+            return None
+        return {"title": d.get("title") or "N/A", "poster": d.get("author_name") or "N/A",
+                "views": "N/A", "likes": "N/A", "comments": "N/A", "desc": "Preview only",
+                "duration_sec": 0, "platform": "Youtube", "est_size_mb": 0.0,
+                "filesize_approx": 0, "_yt_partial": True, "_yt_ts": time.time()}
+    except Exception:
+        return None
+
+def _yt_fetch_metadata_uncached(url, deadline_sec=40):
+    canon = _yt_canonical_url(url)
+    start = time.time()
+    preferred = _yt_preferred_proxy(wait_sec=4)
+    attempts = [
+        (preferred, ["web", "android_vr", "web_embedded"], False),
+        ("__other__", ["android_vr", "web_embedded", "tv"], False),
+    ]
+    if _yt_has_cookies():
+        attempts.append((preferred, ["web", "tv"], True))
+    last_err = None
+    for route, clients, use_cookies in attempts:
+        if time.time() - start > deadline_sec - 5:
+            break
+        if route == "__other__":
+            proxy = None if preferred else _yt_preferred_proxy(wait_sec=min(8, max(1, deadline_sec - (time.time() - start) - 10)))
+            if not preferred and not proxy:
+                clients = ["tv", "android_vr"]
+        else:
+            proxy = route
+        cookie_copy = _yt_cookie_copy() if use_cookies else None
+        try:
+            opts = _yt_link_opts(proxy=proxy, clients=clients, socket_timeout=8)
+            opts.update({"skip_download": True, "retries": 1, "extractor_retries": 1})
+            if cookie_copy:
+                opts["cookiefile"] = cookie_copy
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(canon, download=False)
+            meta = _yt_meta_from_info(info)
+            if meta:
+                logger.info(f"[V98-YT] metadata OK via {'proxy' if proxy else 'direct'} clients={clients} cookies={bool(cookie_copy)} in {time.time()-start:.1f}s")
+                return _yt_cache_meta(canon, meta)
+        except Exception as e:
+            last_err = e
+            logger.warning(f"[V98-YT] metadata attempt failed via {'proxy' if proxy else 'direct'} clients={clients} cookies={bool(cookie_copy)}: {str(e)[:220]}")
+            if _yt_err_has(e, _YT_PERMANENT) and not _yt_err_has(e, _YT_AGE_OR_MEMBER):
+                break
+        finally:
+            if cookie_copy:
+                try: os.remove(cookie_copy)
+                except Exception: pass
+    meta = _yt_oembed_meta(canon, proxy=None) or (_yt_oembed_meta(canon, proxy=preferred) if preferred else None)
+    if meta:
+        logger.info(f"[V98-YT] metadata partial via oEmbed in {time.time()-start:.1f}s (yt-dlp metadata failed: {str(last_err)[:160]})")
+        return _yt_cache_meta(canon, meta)
+    logger.warning(f"[V98-YT] metadata none in {time.time()-start:.1f}s: {str(last_err)[:220]}")
+    return None
+
+def _yt_fetch_metadata(url, deadline_sec=40):
+    canon = _yt_canonical_url(url)
+    cached = _yt_cached_meta(canon)
+    if cached and not cached.get("_yt_partial"):
+        return cached
+    vid = _yt_video_id(canon)
+    event = None
+    owner = True
+    if vid:
+        with _YT_META_LOCK:
+            event = _YT_META_INFLIGHT.get(vid)
+            if event is None:
+                event = threading.Event()
+                _YT_META_INFLIGHT[vid] = event
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            event.wait(timeout=min(float(deadline_sec), 25))
+            cached = _yt_cached_meta(canon)
+            if cached:
+                return cached
+            return _yt_oembed_meta(canon)
+    try:
+        return _yt_fetch_metadata_uncached(canon, deadline_sec=deadline_sec)
+    finally:
+        if vid and event is not None and owner:
+            with _YT_META_LOCK:
+                if _YT_META_INFLIGHT.get(vid) is event:
+                    _YT_META_INFLIGHT.pop(vid, None)
+            event.set()
+
+async def _yt_metadata_async(url, deadline_sec=40):
+    canon = _yt_canonical_url(url)
+    cached = _yt_cached_meta(canon)
+    if cached and not cached.get("_yt_partial"):
+        return cached
+    loop = asyncio.get_running_loop()
+    fut = loop.run_in_executor(_YT_META_EXECUTOR, _yt_fetch_metadata, canon, deadline_sec)
+    try:
+        return await asyncio.wait_for(asyncio.shield(fut), timeout=float(deadline_sec) + 5)
+    except Exception:
+        cached = _yt_cached_meta(canon)
+        if cached:
+            return cached
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(_yt_oembed_meta, canon), timeout=7)
+        except Exception:
+            return None
+
+def _yt_quality_height(pref):
+    try:
+        h = int(str(pref or "").lower().replace("p", ""))
+        return h if h in (1080, 720, 480, 360, 240) else None
+    except Exception:
+        return None
+
+def _yt_download_link(url, download_type, cap_bytes, output_dir, user_id=None, progress_key=None, preferred_quality=None):
+    """YouTube-link download: max 4 video / 3 audio attempts, bounded, overall deadline.
+    Replaces old 31-attempt video loop / 10-attempt audio loop for YouTube links only."""
+    canon = _yt_canonical_url(url)
+    vid = _yt_video_id(canon) or "youtube"
+    start = time.time()
+    deadline = 360
+    hook = make_progress_hook(user_id, progress_key) if (user_id is not None and progress_key) else None
+
+    if download_type == "images":
+        preferred = _yt_preferred_proxy(wait_sec=4)
+        if vid != "youtube":
+            for name, min_size in (("maxresdefault", 5000), ("sddefault", 3000), ("hqdefault", 1000)):
+                for proxy in ([preferred, None] if preferred else [None]):
+                    try:
+                        proxies = {"http": proxy, "https": proxy} if proxy else None
+                        r = requests.get(f"https://i.ytimg.com/vi/{vid}/{name}.jpg", headers={"User-Agent": "Mozilla/5.0"}, proxies=proxies, timeout=8)
+                        if r.status_code == 200 and len(r.content or b"") > min_size:
+                            path = os.path.join(output_dir, f"{vid}_thumb_{uuid.uuid4().hex[:8]}.jpg")
+                            with open(path, "wb") as f:
+                                f.write(r.content)
+                            save_to_file_cache(canon, "images", path)
+                            return [path], "original", f"{os.path.getsize(path)/(1024*1024):.1f}MB"
+                    except Exception:
+                        continue
+        else:
+            # YouTube post/clip/etc: old og:image scrape, but bounded here.
+            try:
+                img_url = scrape_html_images(canon)
+                if img_url:
+                    r = requests.get(img_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
+                    if r.status_code == 200 and len(r.content or b"") > 1000:
+                        path = os.path.join(output_dir, f"yt_img_{uuid.uuid4().hex[:8]}.jpg")
+                        with open(path, "wb") as f:
+                            f.write(r.content)
+                        save_to_file_cache(canon, "images", path)
+                        return [path], "original", f"{os.path.getsize(path)/(1024*1024):.1f}MB"
+            except Exception:
+                pass
+        raise ValueError("NO_IMAGES")
+
+    preferred = _yt_preferred_proxy(wait_sec=10)
+    other = None if preferred else "__proxy_later__"
+    want_h = _yt_quality_height(preferred_quality) if download_type == "video" else None
+
+    def _attempt(route, clients, use_cookies=False, height=None, fmt_override=None):
+        return {"route": route, "clients": clients, "cookies": use_cookies, "height": height, "fmt": fmt_override}
+
+    if download_type == "audio":
+        attempts = [
+            _attempt(preferred, ["android_vr", "web_embedded", "tv"], fmt_override="bestaudio[ext=m4a]/bestaudio/best"),
+            _attempt(other, ["android_vr", "web_embedded", "tv"], fmt_override="bestaudio/best"),
+            _attempt(preferred, ["web", "tv"], use_cookies=_yt_has_cookies(), fmt_override="bestaudio/best"),
+        ]
+    else:
+        attempts = [
+            _attempt(preferred, ["android_vr", "web_embedded", "tv"], height=want_h),
+            _attempt(other, ["android_vr", "web_embedded", "tv"], height=want_h),
+            _attempt(preferred, ["web", "mweb"], use_cookies=_yt_has_cookies(), height=want_h),
+            _attempt(other, ["tv"], height=want_h, fmt_override="best"),
+        ]
+
+    last_err = None
+    too_big = False
+    cookies_tried = False
+    while attempts:
+        if time.time() - start > deadline:
+            break
+        att = attempts.pop(0)
+        route = att["route"]
+        if route == "__proxy_later__":
+            proxy = _yt_preferred_proxy(wait_sec=8)
+            if not proxy and att["clients"] == ["android_vr", "web_embedded", "tv"]:
+                att["clients"] = ["tv", "android_vr"]
+        else:
+            proxy = route
+        height = att["height"]
+        label = f"{height}p" if height else ("audio" if download_type == "audio" else "auto")
+        stem = f"{vid}_{label}_{uuid.uuid4().hex[:10]}"
+        cookie_copy = _yt_cookie_copy() if att["cookies"] else None
+        if att["cookies"]:
+            cookies_tried = True
+        try:
+            opts = _yt_link_opts(proxy=proxy, clients=att["clients"], socket_timeout=30, progress_hook=hook)
+            if download_type == "audio":
+                opts.update({"format": att["fmt"] or "bestaudio/best",
+                             "outtmpl": os.path.join(output_dir, stem + ".%(ext)s"),
+                             "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}],
+                             "ffmpeg_location": ffmpeg_path, "max_filesize": cap_bytes})
+            else:
+                opts.update({"format": att["fmt"] or "bv*+ba/b",
+                             "outtmpl": os.path.join(output_dir, stem + ".%(ext)s"),
+                             "merge_output_format": "mp4", "ffmpeg_location": ffmpeg_path,
+                             "max_filesize": cap_bytes})
+                if height and not att["fmt"]:
+                    opts["format_sort"] = [f"res:{height}"]
+            if cookie_copy:
+                opts["cookiefile"] = cookie_copy
+            logger.info(f"[V98-YT] download attempt type={download_type} via {'proxy' if proxy else 'direct'} clients={att['clients']} cookies={bool(cookie_copy)} label={label} elapsed={time.time()-start:.0f}s")
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(canon, download=True)
+            if isinstance(info, dict) and info.get("entries"):
+                entries = [e for e in info["entries"] if e]
+                if entries:
+                    info = entries[0]
+            try:
+                dl_meta = _yt_meta_from_info(info)
+                if dl_meta:
+                    _yt_cache_meta(canon, dl_meta)
+                    _yt_store_pending_meta(canon, dl_meta)
+            except Exception:
+                pass
+            path = None
+            if download_type == "audio":
+                cand = os.path.join(output_dir, stem + ".mp3")
+                path = cand if os.path.isfile(cand) else None
+            else:
+                cands = []
+                for name in os.listdir(output_dir):
+                    if name.startswith(stem + ".") and not name.endswith((".part", ".ytdl")):
+                        cands.append(os.path.join(output_dir, name))
+                cands.sort(key=lambda pp: (0 if pp.lower().endswith(".mp4") else 1, -os.path.getsize(pp)))
+                path = cands[0] if cands else None
+            if not path or not os.path.isfile(path) or os.path.getsize(path) <= 1000:
+                raise RuntimeError("yt-dlp produced no output file")
+            if os.path.getsize(path) > cap_bytes:
+                try: os.remove(path)
+                except Exception: pass
+                raise ValueError("FILE_TOO_LARGE")
+            if download_type == "audio":
+                save_to_file_cache(canon, "audio", path)
+                return [path], "audio", f"{os.path.getsize(path)/(1024*1024):.1f}MB"
+            w = (info or {}).get("width") or 0
+            h = (info or {}).get("height") or 0
+            actual = min(w, h) if (w and h) else max(w, h)
+            if actual >= 1080: quality = "1080p"
+            elif actual >= 720: quality = "720p"
+            elif actual >= 480: quality = "480p"
+            elif actual >= 360: quality = "360p"
+            elif actual >= 240: quality = "240p"
+            elif actual: quality = "worst"
+            else: quality = label if label != "auto" else "best"
+            save_to_file_cache(canon, "video", path)
+            logger.info(f"[V98-YT] download OK quality={quality} in {time.time()-start:.0f}s")
+            return [path], quality, f"{os.path.getsize(path)/(1024*1024):.1f}MB"
+        except Exception as e:
+            last_err = e
+            logger.warning(f"[V98-YT] download attempt failed type={download_type} label={label} elapsed={time.time()-start:.0f}s: {str(e)[:260]}")
+            try:
+                for name in os.listdir(output_dir):
+                    if name.startswith(stem + "."):
+                        try: os.remove(os.path.join(output_dir, name))
+                        except Exception: pass
+            except Exception:
+                pass
+            msg = str(e).lower()
+            if "file_too_large" in msg or "larger than max-filesize" in msg or "file is larger" in msg:
+                too_big = True
+                if download_type == "video" and (height or 1080) > 360 and time.time() - start < deadline:
+                    attempts.insert(0, _attempt(preferred, ["android_vr", "web_embedded", "tv"], height=360))
+                    too_big = False
+                    continue
+                break
+            if _yt_err_has(e, _YT_PERMANENT) and not _yt_err_has(e, _YT_AGE_OR_MEMBER):
+                break
+            if _yt_err_has(e, _YT_AGE_OR_MEMBER) and cookies_tried:
+                break
+            continue
+        finally:
+            if cookie_copy:
+                try: os.remove(cookie_copy)
+                except Exception: pass
+
+    if download_type == "video" and not too_big and time.time() - start < 150 and not _yt_err_has(last_err, _YT_PERMANENT):
+        try:
+            lux_path = download_with_lux(canon, output_dir, cap_bytes, "cookies.txt" if _yt_has_cookies() else None)
+            if lux_path:
+                save_to_file_cache(canon, "video", lux_path)
+                return [lux_path], "lux", f"{os.path.getsize(lux_path)/(1024*1024):.1f}MB"
+        except Exception as e:
+            last_err = e
+    if too_big:
+        raise ValueError("FILE_TOO_LARGE")
+    if last_err is not None and _yt_err_has(last_err, _YT_BLOCKED):
+        raise ValueError("SITE_BLOCKED")
+    if last_err is not None:
+        raise last_err
+    raise ValueError("FILE_NOT_FOUND")
+
 
 BOT_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
 ADMIN_ID = 6248570946
@@ -1967,13 +2569,20 @@ def progress_hook(d, user_id):
     except Exception:
         pass
 
-async def _poll_progress(bot, chat_id, status_msg, download_key, user_id):
+async def _poll_progress(bot, chat_id, status_msg, download_key, user_id, yt_link=False):
     """Edit status_msg every ~2.5s with clean text (users) or debug text (admin). Cancel when done."""
     last_text = None
+    _yt_poll_start = time.time()
     while True:
         await asyncio.sleep(2.5)
         st = _PROGRESS_STATE.get(download_key)
         if not st:
+            if yt_link and time.time() - _yt_poll_start > 40:
+                _yt_wait = "⏳ YouTube is taking a while to respond... still trying (V98-YT). Please wait, do not resend the link."
+                if _yt_wait != last_text:
+                    last_text = _yt_wait
+                    try: await bot.edit_message_text(chat_id=chat_id, message_id=status_msg.message_id, text=_yt_wait)
+                    except Exception: pass
             continue
         text = st["admin"] if int(user_id) == ADMIN_ID else st["normal"]
         if text != last_text:
@@ -1982,8 +2591,9 @@ async def _poll_progress(bot, chat_id, status_msg, download_key, user_id):
                 await bot.edit_message_text(chat_id=chat_id, message_id=status_msg.message_id, text=text)
             except Exception:
                 pass
-        if st.get("status") == "finished":
+        if st.get("status") == "finished" and not yt_link:
             break
+        # V98-YT: finished = one stream done; merge/upload may follow. Caller cancels poller when truly done.
 
 def deduct_credits(user_id, credit_cost=1, is_batch=False):
     """Deduct N credits (Part 4: >100MB costs 3). One web-API call per credit."""
@@ -2070,44 +2680,23 @@ def save_to_file_cache(link_url, download_type, src_path):
         return None
 
 # --- PART 3: social-media metadata ---
-def get_social_metadata(link):
+def get_social_metadata(link, yt_link=False):
     """Fetch title / poster / views / likes / comments / description / duration / est. size.
     Returns dict, or None on failure (caller falls back to fetch_url_metadata)."""
+    if yt_link and _yt_is_youtube_url(link):
+        return _yt_fetch_metadata(link, deadline_sec=40)
     try:
         # V76: YouTube ONLY uses V51 opts. Everything else uses V35 plain opts exactly as before.
         _is_yt76 = ("youtube.com" in (link or "").lower() or "youtu.be" in (link or "").lower())
         if _is_yt76:
-            # V97-YT: WARP is YouTube-only, so a dead/stuck WARP proxy hangs
-            # ONLY YouTube metadata (other platforms never touch the proxy).
-            # Try DIRECT first (no proxy): works if the datacenter block has
-            # lifted, and avoids a dead proxy entirely. WARP is the fallback
-            # if direct fails. socket_timeout bounds each attempt so a hung
-            # proxy raises instead of freezing.
-            info = None
+            ydl_meta_opts = _yt_ydl_opts_for_youtube({"skip_download": True, "noplaylist": True})
             try:
-                _direct_opts = _yt_ydl_opts_for_youtube({"skip_download": True, "noplaylist": True}, use_proxy=False)
-                _direct_opts["socket_timeout"] = 15
-                try:
-                    if os.path.exists("cookies.txt"): _direct_opts["cookiefile"] = "cookies.txt"
-                except Exception: pass
-                with yt_dlp.YoutubeDL(_direct_opts) as ydl:
-                    info = ydl.extract_info(link, download=False)
-            except Exception:
-                info = None
-            if not info:
-                try:
-                    _warp_opts = _yt_ydl_opts_for_youtube({"skip_download": True, "noplaylist": True}, use_proxy=True)
-                    try:
-                        if os.path.exists("cookies.txt"): _warp_opts["cookiefile"] = "cookies.txt"
-                    except Exception: pass
-                    with yt_dlp.YoutubeDL(_warp_opts) as ydl:
-                        info = ydl.extract_info(link, download=False)
-                except Exception:
-                    info = None
+                if os.path.exists("cookies.txt"): ydl_meta_opts["cookiefile"] = "cookies.txt"
+            except Exception: pass
         else:
             ydl_meta_opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True}
-            with yt_dlp.YoutubeDL(ydl_meta_opts) as ydl:
-                info = ydl.extract_info(link, download=False)
+        with yt_dlp.YoutubeDL(ydl_meta_opts) as ydl:
+            info = ydl.extract_info(link, download=False)
         if not info:
             return None
         if isinstance(info, dict) and info.get("entries"):
@@ -2259,10 +2848,23 @@ async def send_join_prompt(bot, chat_id, user_id, missing):
         except Exception as e:
             logger.error(f"send_join_prompt: {e}")
 
-async def send_meta_after(bot, chat_id, url, meta, user_id=None):
+async def send_meta_after(bot, chat_id, url, meta, user_id=None, yt_link=False):
     try:
         m = meta
-        if m is None:
+        if yt_link and _yt_is_youtube_url(url):
+            # Metadata MUST appear if any exists: upgrade oEmbed partial to full if possible, else send partial.
+            if m is None or (isinstance(m, dict) and m.get("_yt_partial")):
+                try:
+                    _up = await _yt_metadata_async(url, deadline_sec=18)
+                except Exception:
+                    _up = None
+                if _up and (m is None or not _up.get("_yt_partial")):
+                    m = _up
+                elif m is None:
+                    m = _up
+            if m:
+                _yt_store_pending_meta(url, m)
+        elif m is None:
             try:
                 m = await asyncio.to_thread(get_social_metadata, url)
             except Exception:
@@ -2274,7 +2876,7 @@ async def send_meta_after(bot, chat_id, url, meta, user_id=None):
             return
         # V16: attach main keyboard so grid stays after metadata card (it is the last message).
         _mkb = None
-        if user_id is not None:
+        if user_id is not None and not (yt_link and int(chat_id) < 0):
             try: _mkb = get_main_keyboard(get_lang(user_id), user_id == ADMIN_ID)
             except Exception: _mkb = None
         try:
@@ -2332,9 +2934,12 @@ async def get_canonical_key(url: str, chat_id=None, bot=None):
             except: pass
 
     await send_debug(f"🔍 <b>Processing Link:</b>\n<code>{url}</code>")
-    yt_id = youtube_id_from_url(url)
+    yt_id = youtube_id_from_url(url) or _yt_video_id(url)
     if yt_id:
         return f"youtube_{yt_id}"     # same key format yt-dlp produced, so old cache entries still match
+    if _yt_is_youtube_url(url):
+        # V98-YT: clip/post/playlist/channel. Old code ran yt-dlp extraction synchronously here (no timeout, blocked whole bot).
+        return f"youtube_{hashlib.md5(_yt_canonical_url(url).encode()).hexdigest()[:12]}"
 
     short_link_domains = ["vt.tiktok.com", "vm.tiktok.com", "youtu.be/", "t.co/", "instagr.am/", "fb.watch/"]
     is_short_link = any(domain in url.lower() for domain in short_link_domains)
@@ -2711,7 +3316,7 @@ async def schedule_deletion(bot, chat_id, message_ids, delay):
         except: pass
 
 def fetch_url_metadata(url):
-    ydl_opts = {'quiet': True, 'no_warnings': True, 'skip_download': True, 'socket_timeout': 15}
+    ydl_opts = {'quiet': True, 'no_warnings': True, 'skip_download': True}
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -4497,11 +5102,13 @@ def download_with_lux(url, output_dir, cap_bytes, cookiefile=None):
     return None
 
 
-def download_media_engine(url: str, download_type: str, max_mb=None, user_id=None, progress_key=None, preferred_quality=None):
+def download_media_engine(url: str, download_type: str, max_mb=None, user_id=None, progress_key=None, preferred_quality=None, yt_link=False):
     cap_mb = int(max_mb or get_mtproto_max_mb())
     cap_bytes = cap_mb * 1024 * 1024
     output_dir = "downloads"
     os.makedirs(output_dir, exist_ok=True)
+    if yt_link and _yt_is_youtube_url(url):
+        url = _yt_canonical_url(url)
     # PART 2: file-cache hit BEFORE any fresh download (key = link only, quality ignored).
     # Safe because save_to_file_cache() is only called for single-file video/audio/images
     # downloads — carousel URLs never write a single-file entry, so a hit here means the
@@ -4513,10 +5120,16 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
     if download_type in ("video", "audio", "images") and not _skip_file_cache:
         _cached = get_cached_file(url, download_type, preferred_quality=preferred_quality)
         if _cached:
-            _copy = os.path.join(output_dir, os.path.basename(_cached))
+            # V98-YT: unique copy name so two users on same video cannot overwrite/delete each other's file.
+            _copy = os.path.join(output_dir, (f"yt_cache_{uuid.uuid4().hex[:8]}_" + os.path.basename(_cached)) if yt_link else os.path.basename(_cached))
             try:
                 shutil.copyfile(_cached, _copy)
                 _label = "audio" if download_type == "audio" else ("original" if download_type == "images" else "cached")
+                if yt_link and download_type == "video":
+                    for _q in ("1080p", "720p", "480p", "360p", "240p"):
+                        if f"_{_q}_" in os.path.basename(_cached) or f"_{_q}." in os.path.basename(_cached):
+                            _label = _q
+                            break
                 return [_copy], _label, f"{os.path.getsize(_copy)/(1024*1024):.1f}MB"
             except Exception:
                 pass
@@ -4536,13 +5149,17 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
     if cookiefile: ydl_opts['cookiefile'] = cookiefile
 
     # ===== EDIT A: carousel branch (no cookies passed here) =====
-    if download_type in ('video', 'images'):
+    if download_type in ('video', 'images') and not yt_link:
         car = download_carousel(url, output_dir, cap_bytes, http_headers)
         if car:
             total = sum(os.path.getsize(p) for p in car)
             return car, "carousel", f"{total/(1024*1024):.1f}MB"
     # ============================================================
-    
+
+    if yt_link and _yt_is_youtube_url(url) and download_type in ('video', 'audio', 'images'):
+        # V98-YT only. Music/FB/IG/TikTok never reach here (yt_link=False).
+        return _yt_download_link(url, download_type, cap_bytes, output_dir, user_id=user_id, progress_key=progress_key, preferred_quality=preferred_quality)
+
     if download_type == 'audio':
         # V80 FIX (Music download hang): audio had NO fallback, video had 3.
         # V79 audio tried only bestaudio/best on WARP, no timeout, no DIRECT fallback.
@@ -5277,11 +5894,17 @@ async def process_url_batch(bot, user_id, chat_id, target_destination_id, urls, 
         batch_notice = await bot.send_message(chat_id=chat_id, text=t["batch_start"].format(download_type.upper(), len(urls)), reply_markup=stop_markup, parse_mode="Markdown")
         for index, url in enumerate(urls[start_index:], start=start_index+1):
             if not active_batch_sessions.get(user_id, False): break
+            _is_yt_batch = _yt_is_youtube_url(url)
+            _b_meta = None
+            if _is_yt_batch:
+                url = _yt_canonical_url(url)
+                try: _b_meta = await _yt_metadata_async(url, deadline_sec=40)
+                except Exception: _b_meta = None
             # FIX: Download Limits were only checked for single downloads, batch bypassed them.
             # Now batch also checks duration/size limits per link before charging credit.
             if user_id != ADMIN_ID:
                 try:
-                    _b_meta = await asyncio.to_thread(get_social_metadata, url) if get_social_metadata else None
+                    _b_meta = _b_meta if _is_yt_batch else (await asyncio.to_thread(get_social_metadata, url) if get_social_metadata else None)
                     if _b_meta:
                         _b_key = detect_platform_key(url, _b_meta.get("platform", ""))
                         _b_limits = get_platform_limits(_b_key)
@@ -5291,6 +5914,9 @@ async def process_url_batch(bot, user_id, chat_id, target_destination_id, urls, 
                             if not _b_time_ok: _why.append(f"⏱️ Duration exceeds {_b_limits['min']} min for {_b_key}")
                             if not _b_size_ok: _why.append(f"📦 Est. size exceeds {_b_limits['mb']} MB for {_b_key}")
                             await bot.send_message(chat_id=chat_id, text=f"❌ Skipping link {index}/{len(urls)} — limit:\n" + "\n".join(_why), reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
+                            if _is_yt_batch:
+                                try: await send_meta_after(bot, chat_id, url, _b_meta, user_id=user_id, yt_link=True)
+                                except Exception: pass
                             continue
                 except Exception as _be: logger.warning(f"Batch limit check failed for {url}: {_be}")
             credit_charged = False
@@ -5358,7 +5984,7 @@ async def process_url_batch(bot, user_id, chat_id, target_destination_id, urls, 
                     save_json_file(CACHE_FILE, cache)
 
                 # ===== EDIT D1: batch carousel cache hit =====
-                if ckey in cache and cache[ckey].get("type") == "carousel" and not _fb_stale_poster_cache(cache[ckey], url, download_type):
+                if ckey in cache and cache[ckey].get("type") == "carousel" and not _is_yt_batch and not _fb_stale_poster_cache(cache[ckey], url, download_type):
                     try:
                         ids = await send_cached_carousel(bot, target_destination_id, cache[ckey], ckey)
                         if not ids:
@@ -5370,6 +5996,9 @@ async def process_url_batch(bot, user_id, chat_id, target_destination_id, urls, 
                         save_json_file(CACHE_FILE, cache)
                         await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
                         success_count += 1
+                        if _is_yt_batch:
+                            try: await send_meta_after(bot, target_destination_id, url, _b_meta, user_id=user_id, yt_link=True)
+                            except Exception: pass
                         credit_charged = False
                         if user_id != ADMIN_ID and record_batch_success_for_ad(user_id):
                             await _pause_batch_for_ad(bot, user_id, chat_id, urls, index, target_destination_id, download_type, t, can_resume=index < len(urls))
@@ -5379,7 +6008,7 @@ async def process_url_batch(bot, user_id, chat_id, target_destination_id, urls, 
                 # =============================================
             
                 # V16: images cache hit - for images batch, and for video batch where link is actually an image (mixed batch).
-                if ckey in cache and cache[ckey].get("type") == "images" and not (download_type == "video" and _fb_is_video_link(url)):
+                if ckey in cache and cache[ckey].get("type") == "images" and not (_is_yt_batch and download_type in ("video", "audio")) and not (download_type == "video" and _fb_is_video_link(url)):
                     _cq = cache[ckey].get("qualities", {})
                     if "original" in _cq:
                         try:
@@ -5393,13 +6022,16 @@ async def process_url_batch(bot, user_id, chat_id, target_destination_id, urls, 
                             save_json_file(CACHE_FILE, cache)
                             await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
                             success_count += 1
+                            if _is_yt_batch:
+                                try: await send_meta_after(bot, target_destination_id, url, _b_meta, user_id=user_id, yt_link=True)
+                                except Exception: pass
                             credit_charged = False
                             if user_id != ADMIN_ID and record_batch_success_for_ad(user_id):
                                 await _pause_batch_for_ad(bot, user_id, chat_id, urls, index, target_destination_id, download_type, t, can_resume=index < len(urls))
                                 break
                             continue
                         except Exception as e: logger.error(f"Batch image cache fail {ckey}: {e}")
-                if ckey in cache and cache[ckey].get("type") == "video":
+                if ckey in cache and cache[ckey].get("type") == "video" and not (_is_yt_batch and download_type != "video"):
                     qualities_order = ["1080p", "720p", "480p", "360p", "240p", "worst"]
                     cached_qualities = cache[ckey].get("qualities", {})
                     best_cached_quality = None
@@ -5420,6 +6052,9 @@ async def process_url_batch(bot, user_id, chat_id, target_destination_id, urls, 
                             save_json_file(CACHE_FILE, cache)
                             await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
                             success_count += 1
+                            if _is_yt_batch:
+                                try: await send_meta_after(bot, target_destination_id, url, _b_meta, user_id=user_id, yt_link=True)
+                                except Exception: pass
                             credit_charged = False
                             if user_id != ADMIN_ID and record_batch_success_for_ad(user_id):
                                 await _pause_batch_for_ad(bot, user_id, chat_id, urls, index, target_destination_id, download_type, t, can_resume=index < len(urls))
@@ -5436,10 +6071,14 @@ async def process_url_batch(bot, user_id, chat_id, target_destination_id, urls, 
                 _eff_dl_type = download_type
                 file_paths, res, size = None, None, None
                 try:
-                    file_paths, res, size = await asyncio.to_thread(download_media_engine, url, download_type, effective_max_mb)
+                    if _is_yt_batch:
+                        _yt_b_loop = asyncio.get_running_loop()
+                        file_paths, res, size = await asyncio.wait_for(_yt_b_loop.run_in_executor(_YT_DL_EXECUTOR, download_media_engine, url, download_type, effective_max_mb, user_id, None, None, True), timeout=420)
+                    else:
+                        file_paths, res, size = await asyncio.to_thread(download_media_engine, url, download_type, effective_max_mb)
                 except Exception:
                     file_paths = None
-                if (not file_paths) and download_type in ("video", "audio") and not _fb_is_video_link(url):
+                if (not file_paths) and download_type in ("video", "audio") and not _is_yt_batch and not _fb_is_video_link(url):
                     try:
                         _fp2, _res2, _sz2 = await asyncio.to_thread(download_media_engine, url, "images", effective_max_mb)
                         if _fp2:
@@ -5462,6 +6101,9 @@ async def process_url_batch(bot, user_id, chat_id, target_destination_id, urls, 
                     if results:
                         await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
                         success_count += 1
+                        if _is_yt_batch:
+                            try: await send_meta_after(bot, target_destination_id, url, _b_meta, user_id=user_id, yt_link=True)
+                            except Exception: pass
                         if user_id != ADMIN_ID and record_batch_success_for_ad(user_id):
                             await _pause_batch_for_ad(bot, user_id, chat_id, urls, index, target_destination_id, download_type, t, can_resume=index < len(urls))
                             break
@@ -5494,27 +6136,61 @@ async def process_url_batch(bot, user_id, chat_id, target_destination_id, urls, 
                         os.remove(file_paths[0])
                         await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
                         success_count += 1
+                        if _is_yt_batch:
+                            try: await send_meta_after(bot, target_destination_id, url, _b_meta, user_id=user_id, yt_link=True)
+                            except Exception: pass
                         credit_charged = False
                         if user_id != ADMIN_ID and record_batch_success_for_ad(user_id):
                             await _pause_batch_for_ad(bot, user_id, chat_id, urls, index, target_destination_id, download_type, t, can_resume=index < len(urls))
                             break
                     else:
                         qual_tag = f"[{res}]"
-                        sent = await send_video_file(bot, chat_id, target_destination_id, file_paths[0], f"Item {index}/{len(urls)} {qual_tag} Size {size}", None, status_msg)
-                        credit_charged = False
-                        if target_destination_id == chat_id:
-                            warn = await bot.send_message(chat_id=target_destination_id, text="⏳ Auto-deletes in 9 mins")
-                            asyncio.create_task(schedule_deletion(bot, target_destination_id, [sent.message_id, warn.message_id], 540))
-                        try:
-                            vmsg = await bot.send_video(chat_id=VIDEO_VAULT_ID, video=sent.video.file_id, caption=f"{ckey} [{res}]")
-                            cache = load_json_file(CACHE_FILE)
-                            if ckey not in cache: cache[ckey] = {"type": "video", "timestamp": time.time(), "qualities": {}, "hits": 0}
-                            cache[ckey]["qualities"][res] = {"file_id": sent.video.file_id, "vault_msg_id": vmsg.message_id, "size": size}
-                            save_json_file(CACHE_FILE, cache)
-                        except Exception as e: logger.error(f"Vault save: {e}")
+                        if _is_yt_batch and download_type == "audio":
+                            _af = _audio_clean_filename(_b_meta, ckey)
+                            _a_title = _af[1] if _af else None
+                            _a_perf = _af[2] if _af else None
+                            if _af:
+                                try:
+                                    _new_p = os.path.join(os.path.dirname(file_paths[0]), _af[0])
+                                    if os.path.abspath(file_paths[0]) != os.path.abspath(_new_p):
+                                        if os.path.exists(_new_p): os.remove(_new_p)
+                                        os.rename(file_paths[0], _new_p)
+                                        file_paths[0] = _new_p
+                                except Exception: pass
+                            _a_cap = f"Item {index}/{len(urls)} 🎵 {_a_title} Size {size}" if _a_title else f"Item {index}/{len(urls)} 🎵 Size {size}"
+                            sent = await send_audio_file(bot, target_destination_id, file_paths[0], _a_cap, None, status_msg, title=_a_title, performer=_a_perf)
+                            credit_charged = False
+                            if target_destination_id == chat_id:
+                                warn = await bot.send_message(chat_id=target_destination_id, text="⏳ Auto-deletes in 9 mins")
+                                asyncio.create_task(schedule_deletion(bot, target_destination_id, [sent.message_id, warn.message_id], 540))
+                            try:
+                                vmsg = await bot.send_audio(chat_id=VIDEO_VAULT_ID, audio=sent.audio.file_id, caption=ckey)
+                                cache = load_json_file(CACHE_FILE)
+                                if ckey not in cache: cache[ckey] = {"type": "audio", "timestamp": time.time(), "qualities": {}, "hits": 0}
+                                cache[ckey]["type"] = "audio"
+                                cache[ckey]["qualities"]["audio"] = {"file_id": sent.audio.file_id, "vault_msg_id": vmsg.message_id, "size": size}
+                                if _a_title: cache[ckey]["title"] = _a_title
+                                save_json_file(CACHE_FILE, cache)
+                            except Exception as e: logger.error(f"Vault save audio: {e}")
+                        else:
+                            sent = await send_video_file(bot, chat_id, target_destination_id, file_paths[0], f"Item {index}/{len(urls)} {qual_tag} Size {size}", None, status_msg)
+                            credit_charged = False
+                            if target_destination_id == chat_id:
+                                warn = await bot.send_message(chat_id=target_destination_id, text="⏳ Auto-deletes in 9 mins")
+                                asyncio.create_task(schedule_deletion(bot, target_destination_id, [sent.message_id, warn.message_id], 540))
+                            try:
+                                vmsg = await bot.send_video(chat_id=VIDEO_VAULT_ID, video=sent.video.file_id, caption=f"{ckey} [{res}]")
+                                cache = load_json_file(CACHE_FILE)
+                                if ckey not in cache: cache[ckey] = {"type": "video", "timestamp": time.time(), "qualities": {}, "hits": 0}
+                                cache[ckey]["qualities"][res] = {"file_id": sent.video.file_id, "vault_msg_id": vmsg.message_id, "size": size}
+                                save_json_file(CACHE_FILE, cache)
+                            except Exception as e: logger.error(f"Vault save: {e}")
                         os.remove(file_paths[0])
                         await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
                         success_count += 1
+                        if _is_yt_batch:
+                            try: await send_meta_after(bot, target_destination_id, url, _b_meta, user_id=user_id, yt_link=True)
+                            except Exception: pass
                         credit_charged = False
                         if user_id != ADMIN_ID and record_batch_success_for_ad(user_id):
                             await _pause_batch_for_ad(bot, user_id, chat_id, urls, index, target_destination_id, download_type, t, can_resume=index < len(urls))
@@ -5522,6 +6198,9 @@ async def process_url_batch(bot, user_id, chat_id, target_destination_id, urls, 
                 else:
                     await bot.edit_message_text(chat_id=chat_id, message_id=status_msg.message_id, text=f"❌ [{index}] {t['failed_generic']}")
                     fail_count += 1
+                    if _is_yt_batch:
+                        try: await send_meta_after(bot, target_destination_id, url, _b_meta, user_id=user_id, yt_link=True)
+                        except Exception: pass
                     if credit_charged:
                         refund_download_counter(user_id, is_batch=True)
                         credit_charged = False
@@ -5529,6 +6208,9 @@ async def process_url_batch(bot, user_id, chat_id, target_destination_id, urls, 
                 try: await bot.edit_message_text(chat_id=chat_id, message_id=status_msg.message_id, text=f"❌ [{index}] {str(e)[:50]}")
                 except: pass
                 fail_count += 1
+                if _is_yt_batch:
+                    try: await send_meta_after(bot, target_destination_id, url, _b_meta, user_id=user_id, yt_link=True)
+                    except Exception: pass
                 if credit_charged:
                     refund_download_counter(user_id, is_batch=True)
                     credit_charged = False
@@ -5932,32 +6614,6 @@ def _music_get_downloads_left(user_id):
     except Exception:
         return get_free_amount()
 
-
-# V97-YT: capped metadata for the format menu. get_social_metadata had NO
-# timeout, so a stalled YouTube lookup left "Checking link..." forever.
-# fetch_url_metadata ran SYNC on the event loop with no timeout, so if it
-# hung it froze the WHOLE bot. Both are now threaded + capped; on timeout
-# we return meta=None and the caller shows the format menu with a fallback
-# title instead of hanging.
-META_FETCH_TIMEOUT = 60
-META_FALLBACK_TIMEOUT = 30
-async def _fetch_link_meta_for_menu(url):
-    meta = None
-    try:
-        meta = await asyncio.wait_for(asyncio.to_thread(get_social_metadata, url), timeout=META_FETCH_TIMEOUT)
-    except Exception:
-        meta = None
-    if meta:
-        title = meta.get("title", "N/A")
-        _d = int(meta.get("duration_sec") or 0)
-        dur = f"{_d // 60}m {_d % 60:02d}s" if _d else "N/A"
-        return meta, title, dur
-    try:
-        title, dur = await asyncio.wait_for(asyncio.to_thread(fetch_url_metadata, url), timeout=META_FALLBACK_TIMEOUT)
-    except Exception:
-        title, dur = "Media Link", "N/A"
-    return None, title, dur
-
 async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = update.message.text if update.message.text else ""
     user_id = update.message.from_user.id
@@ -6324,9 +6980,24 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await update.message.reply_text(t["batch_detected"].format(len(extracted_urls)), reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
         return
     url = extracted_urls[0]
+    if _yt_is_youtube_url(url):
+        url = _yt_canonical_url(url)
+        status_preview = await update.message.reply_text("🔍 Checking link... (V98-YT)")
+        asyncio.create_task(_yt_show_format_menu(context.bot, chat_id, user_id, url, t, lang, status_msg=status_preview))
+        return
     status_preview = await update.message.reply_text("🔍 Checking link...")
-    # PART 3: fetch metadata BEFORE the quality/format menu (V97-YT: capped)
-    meta, title, dur = await _fetch_link_meta_for_menu(url)
+    # PART 3: fetch metadata BEFORE the quality/format menu
+    meta = None
+    try:
+        meta = await asyncio.to_thread(get_social_metadata, url)
+    except Exception:
+        meta = None
+    if meta:
+        title = meta.get("title", "N/A")
+        _d = int(meta.get("duration_sec") or 0)
+        dur = f"{_d // 60}m {_d % 60:02d}s" if _d else "N/A"
+    else:
+        title, dur = fetch_url_metadata(url)
     try: await status_preview.delete()
     except: pass
     # PART 4: limits + credit cost (10 min / 200 MB defaults, >100 MB = 3 credits)
@@ -6507,7 +7178,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V97-YT"
+BOT_VERSION = "V98-YT"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
@@ -6648,27 +7319,127 @@ def _audio_clean_filename(meta, ckey):
     except Exception:
         return None
 
-# V97-YT: total cap on download+send. The download had a wait_for, but the
-# send (Bot API / MTProto upload) had NO timeout, so a stalled send sat on
-# "Fetching your video" forever with no error and leaked the download slot.
-# Now the whole thing is capped at 600s: if it hangs, we send the timeout
-# error here and return False, and the caller's finally frees the slot.
-CACHED_DL_TOTAL_TIMEOUT = 600
-async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credit_cost=1, preferred_quality=None, meta=None, quiet_first_fail=False):
-    try:
-        return await asyncio.wait_for(
-            _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t, credit_cost, preferred_quality, meta, quiet_first_fail),
-            timeout=CACHED_DL_TOTAL_TIMEOUT)
-    except (asyncio.TimeoutError, TimeoutError):
-        logger.error(f"DL total timeout {url} after {CACHED_DL_TOTAL_TIMEOUT}s - send stalled, freeing slot")
-        try:
-            kb = get_main_keyboard(get_lang(user_id), user_id == ADMIN_ID)
-            await bot.send_message(chat_id=chat_id, text="⚠️ This is taking too long, so I stopped. Please try again later.", reply_markup=kb)
-        except Exception:
-            pass
-        return False
 
-async def _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t, credit_cost=1, preferred_quality=None, meta=None, quiet_first_fail=False):
+# ============================================================
+# V98-YT async entry points (YouTube link only)
+# ============================================================
+async def _yt_show_format_menu(bot, chat_id, user_id, url, t, lang, status_msg=None, prefix=""):
+    url = _yt_canonical_url(url)
+    _key = (user_id, _yt_video_id(url) or url)
+    with _YT_INFLIGHT_LOCK:
+        if _key in _YT_MENU_INFLIGHT:
+            try: await bot.send_message(chat_id=chat_id, text="⏳ Already checking that YouTube link (V98-YT). Please wait.")
+            except Exception: pass
+            return False
+        _YT_MENU_INFLIGHT.add(_key)
+    meta = None
+    try:
+        meta = await _yt_metadata_async(url, deadline_sec=40)
+        if meta:
+            title = meta.get("title", "N/A") or "N/A"
+            _d = int(meta.get("duration_sec") or 0)
+            dur = f"{_d // 60}m {_d % 60:02d}s" if _d else "N/A"
+        else:
+            title, dur = "YouTube link", "N/A"
+        _credit_cost = 1
+        if meta:
+            try:
+                _plat_key = detect_platform_key(url, meta.get("platform", ""))
+                _plat_limits = get_platform_limits(_plat_key)
+                _credit_cost, _time_ok, _size_ok = calculate_cost_and_limits(meta, _plat_limits)
+                if user_id != ADMIN_ID and (not _time_ok or not _size_ok):
+                    _why = []
+                    if not _time_ok:
+                        _why.append(f"⏱️ Duration {float(meta.get('duration_sec') or 0)/60:.1f} min exceeds {_plat_limits['min']} min limit for {_plat_key}")
+                    if not _size_ok:
+                        _why.append(f"📦 Est. size {float(meta.get('est_size_mb') or 0):.1f} MB exceeds {_plat_limits['mb']} MB limit for {_plat_key}")
+                    if status_msg is not None:
+                        try: await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
+                        except Exception: pass
+                    await bot.send_message(chat_id=chat_id, text="❌ Cannot download this link:\n" + "\n".join(_why), reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
+                    await send_meta_after(bot, chat_id, url, meta, user_id=user_id, yt_link=True)
+                    return True
+            except Exception:
+                _credit_cost = 1
+        payload_key = f"single_{user_id}_{int(time.time()*1000)}"
+        pending_single_links[payload_key] = url
+        PENDING_META[payload_key] = meta
+        PENDING_CREDIT_COST[payload_key] = _credit_cost
+        _yt_store_pending_meta(url, meta, _credit_cost)
+        if not _yt_meta_key(url):
+            _save_pending_file()
+        _vid = _yt_video_id(url)
+        _fmt_suffix = f"yt_{_vid}" if _vid else payload_key
+        keyboard = [[InlineKeyboardButton(t["btn_video"], callback_data=f"fmt_vid_{_fmt_suffix}")],[InlineKeyboardButton(t["btn_audio"], callback_data=f"fmt_aud_{_fmt_suffix}")],[InlineKeyboardButton(t["btn_image"], callback_data=f"fmt_img_{_fmt_suffix}")]]
+        _cost_line = f"\n💳 Cost: {_credit_cost} credit{'s' if _credit_cost != 1 else ''}" if _credit_cost > 1 else ""
+        if status_msg is not None:
+            try: await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
+            except Exception: pass
+        _fmt_text = f"{prefix}🎬 {title}\n⏱️ {dur}{_cost_line}\n\n{t['ask_format']}\n\n🔗 {url}"
+        try:
+            await bot.send_message(chat_id=chat_id, text=_fmt_text, reply_markup=InlineKeyboardMarkup(keyboard))
+        except Exception:
+            await bot.send_message(chat_id=chat_id, text=f"{prefix}🎬 Video found\n⏱️ {dur}\n\n{t['ask_format']}\n\n🔗 {url}", reply_markup=InlineKeyboardMarkup(keyboard))
+        return True
+    except Exception as e:
+        logger.error(f"[V98-YT] format menu failed: {e}")
+        if status_msg is not None:
+            try: await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
+            except Exception: pass
+        try: await bot.send_message(chat_id=chat_id, text="❌ Couldn't check that YouTube link. Please try again.", reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
+        except Exception: pass
+        if meta:
+            try: await send_meta_after(bot, chat_id, url, meta, user_id=user_id, yt_link=True)
+            except Exception: pass
+        return False
+    finally:
+        with _YT_INFLIGHT_LOCK:
+            _YT_MENU_INFLIGHT.discard(_key)
+
+async def _yt_run_download(bot, chat_id, user_id, url, dl_type, t, credit_cost=1, meta=None, preferred_quality=None, lang="en"):
+    url = _yt_canonical_url(url)
+    _key = (user_id, _yt_video_id(url) or url, dl_type, str(preferred_quality or ""))
+    with _YT_INFLIGHT_LOCK:
+        if _key in _YT_DL_INFLIGHT:
+            try: await bot.send_message(chat_id=chat_id, text="⏳ That YouTube download is already running (V98-YT). Please wait.")
+            except Exception: pass
+            return False
+        _YT_DL_INFLIGHT.add(_key)
+    try:
+        if meta is None:
+            meta, _stored_cost = _yt_load_pending_meta(url)
+            if credit_cost == 1 and _stored_cost:
+                credit_cost = _stored_cost
+        _can = await acquire_slot()
+        if _can:
+            try:
+                return await cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credit_cost, preferred_quality=preferred_quality, meta=meta, yt_link=True)
+            finally:
+                await release_slot()
+        _pos = download_queue.qsize() + 1
+        await download_queue.put({'func': cached_download_and_send, 'args': (bot, chat_id, user_id, url, dl_type, t), 'kwargs': {'credit_cost': credit_cost, 'preferred_quality': preferred_quality, 'meta': meta, 'yt_link': True}})
+        _free = shutil.disk_usage(".").free // (1024*1024)
+        await bot.send_message(chat_id=chat_id, text=t["server_busy"].format(active_downloads, MAX_CONCURRENT_SHORT, _free, _pos), parse_mode="Markdown", reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
+        return True
+    except Exception as e:
+        logger.error(f"[V98-YT] run download failed: {e}")
+        try: await bot.send_message(chat_id=chat_id, text="❌ YouTube download failed. Please try again.", reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
+        except Exception: pass
+        if meta:
+            try: await send_meta_after(bot, chat_id, url, meta, user_id=user_id, yt_link=True)
+            except Exception: pass
+        return False
+    finally:
+        with _YT_INFLIGHT_LOCK:
+            _YT_DL_INFLIGHT.discard(_key)
+
+async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credit_cost=1, preferred_quality=None, meta=None, quiet_first_fail=False, yt_link=False):
+    if yt_link and _yt_is_youtube_url(url):
+        url = _yt_canonical_url(url)
+        if meta is None:
+            meta, _yt_stored_cost = _yt_load_pending_meta(url)
+            if credit_cost == 1 and _yt_stored_cost:
+                credit_cost = _yt_stored_cost
     cache = load_json_file(CACHE_FILE)
     ckey = await get_canonical_key(url, chat_id, bot)
     
@@ -6678,7 +7449,7 @@ async def _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t
         save_json_file(CACHE_FILE, cache)
 
     # ===== EDIT B: carousel cache hit (instant) =====
-    if ckey in cache and cache[ckey].get("type") == "carousel" and dl_type in ("video", "images") and not _fb_stale_poster_cache(cache[ckey], url, dl_type):
+    if ckey in cache and cache[ckey].get("type") == "carousel" and dl_type in ("video", "images") and not yt_link and not _fb_stale_poster_cache(cache[ckey], url, dl_type):
         try:
             kb = get_main_keyboard(get_lang(user_id), user_id == ADMIN_ID)
             ids = await send_cached_carousel(bot, chat_id, cache[ckey], ckey)
@@ -6687,7 +7458,7 @@ async def _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t
             cache[ckey]["hits"] = cache[ckey].get("hits", 0) + 1
             save_json_file(CACHE_FILE, cache)
             deduct_credits(user_id, credit_cost, is_batch=False)
-            await send_meta_after(bot, chat_id, url, meta, user_id=user_id)
+            await send_meta_after(bot, chat_id, url, meta, user_id=user_id, yt_link=yt_link)
             return True
         except Exception as e:
             logger.error(f"Carousel cache hit failed {ckey}: {e}")  # falls through to re-download
@@ -6744,7 +7515,7 @@ async def _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t
                     cache[ckey]["hits"] = cache[ckey].get("hits",0)+1
                     save_json_file(CACHE_FILE, cache)
                     deduct_credits(user_id, credit_cost, is_batch=False)
-                    await send_meta_after(bot, chat_id, url, meta, user_id=user_id)
+                    await send_meta_after(bot, chat_id, url, meta, user_id=user_id, yt_link=yt_link)
                     return True
             except Exception as e:
                 logger.error(f"Cache send fail {ckey} {best_cached_quality}: {e}")
@@ -6761,7 +7532,7 @@ async def _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t
                         cache[ckey]["hits"] = cache[ckey].get("hits",0)+1
                         save_json_file(CACHE_FILE, cache)
                         deduct_credits(user_id, credit_cost, is_batch=False)
-                        await send_meta_after(bot, chat_id, url, meta, user_id=user_id)
+                        await send_meta_after(bot, chat_id, url, meta, user_id=user_id, yt_link=yt_link)
                         return True
                 except Exception as e2:
                     logger.error(f"Vault fallback fail: {e2}")
@@ -6769,10 +7540,10 @@ async def _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t
                         del cache[ckey]["qualities"][best_cached_quality]
                         save_json_file(CACHE_FILE, cache)
 
-    status_msg = await bot.send_message(chat_id=chat_id, text=t["fetching"].format(dl_type) + f"\n`{ckey}`", parse_mode="Markdown")
+    status_msg = await bot.send_message(chat_id=chat_id, text=t["fetching"].format(dl_type) + (" (V98-YT)" if yt_link else "") + f"\n`{ckey}`", parse_mode="Markdown")
     # PART 1: start progress poller (edits status_msg with clean text / admin debug)
     _progress_key = f"{user_id}_{int(time.time()*1000)}"
-    _progress_task = asyncio.create_task(_poll_progress(bot, chat_id, status_msg, _progress_key, user_id))
+    _progress_task = asyncio.create_task(_poll_progress(bot, chat_id, status_msg, _progress_key, user_id, yt_link=yt_link))
     try:
         free_mb = shutil.disk_usage(".").free // (1024*1024)
         min_free = get_min_free_disk_mb()
@@ -6780,8 +7551,13 @@ async def _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t
         if free_mb < min_free + 150: effective_max_mb = min(effective_max_mb, 50)
             
         LAST_CAROUSEL_TRACE.clear()
-        file_paths, res, size = await asyncio.wait_for(
-            asyncio.to_thread(download_media_engine, url, dl_type, effective_max_mb, user_id, _progress_key, _pref if dl_type == 'video' else None), timeout=420)
+        if yt_link and _yt_is_youtube_url(url):
+            _yt_loop = asyncio.get_running_loop()
+            file_paths, res, size = await asyncio.wait_for(
+                _yt_loop.run_in_executor(_YT_DL_EXECUTOR, download_media_engine, url, dl_type, effective_max_mb, user_id, _progress_key, _pref if dl_type == 'video' else None, True), timeout=420)
+        else:
+            file_paths, res, size = await asyncio.wait_for(
+                asyncio.to_thread(download_media_engine, url, dl_type, effective_max_mb, user_id, _progress_key, _pref if dl_type == 'video' else None), timeout=420)
         if user_id == ADMIN_ID and LAST_CAROUSEL_TRACE:
             try:
                 await bot.send_message(chat_id=chat_id, text="🧪 Carousel trace:\n" + "\n".join(LAST_CAROUSEL_TRACE)[:3500])
@@ -6810,7 +7586,7 @@ async def _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t
             await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
             deduct_credits(user_id, credit_cost, is_batch=False)
             await bot.send_message(chat_id=chat_id, text=t["download_success"], reply_markup=kb)
-            await send_meta_after(bot, chat_id, url, meta, user_id=user_id)
+            await send_meta_after(bot, chat_id, url, meta, user_id=user_id, yt_link=yt_link)
             return True
         # =============================================
 
@@ -6833,6 +7609,9 @@ async def _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t
                 try:
                     _old_p = file_paths[0]
                     _new_p = os.path.join(os.path.dirname(_old_p), _af[0])
+                    if yt_link and os.path.exists(_new_p) and os.path.abspath(_old_p) != os.path.abspath(_new_p):
+                        _stem, _ext = os.path.splitext(_new_p)
+                        _new_p = f"{_stem}_{uuid.uuid4().hex[:6]}{_ext}"
                     if os.path.abspath(_old_p) != os.path.abspath(_new_p):
                         if os.path.exists(_new_p): os.remove(_new_p)
                         os.rename(_old_p, _new_p)
@@ -6869,7 +7648,7 @@ async def _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t
         deduct_credits(user_id, credit_cost, is_batch=False)
         
         await bot.send_message(chat_id=chat_id, text=t["download_success"], reply_markup=kb)
-        await send_meta_after(bot, chat_id, url, meta, user_id=user_id)
+        await send_meta_after(bot, chat_id, url, meta, user_id=user_id, yt_link=yt_link)
         return True
     except Exception as e:
         try:
@@ -6909,6 +7688,9 @@ async def _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t
         # V16: edit_message_text cannot carry a ReplyKeyboard (only Inline). Edit text only, then send a new msg with kb so grid re-appears.
         try: await bot.edit_message_text(chat_id=chat_id, message_id=status_msg.message_id, text=err)
         except: pass
+        if yt_link and _yt_is_youtube_url(url):
+            try: await send_meta_after(bot, chat_id, url, meta, user_id=user_id, yt_link=True)
+            except Exception: pass
         try: await bot.send_message(chat_id=chat_id, text="\U0001F447 Send another link \U0001F517", reply_markup=kb)
         except: pass
         return False
@@ -6917,7 +7699,22 @@ async def _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t
 async def _resume_pending_link_to_format_menu(bot, chat_id, user_id, retry_url, t):
     """V11: After refill, show Video/Audio/Images + quality picker instead of auto-downloading.
     Same menu as a fresh link send. Never calls cached_download_and_send directly."""
-    meta, title, dur = await _fetch_link_meta_for_menu(retry_url)  # V97-YT: capped
+    if _yt_is_youtube_url(retry_url):
+        return await _yt_show_format_menu(bot, chat_id, user_id, _yt_canonical_url(retry_url), t, get_lang(user_id), status_msg=None, prefix="✅ Refilled! Your link is ready:\n\n")
+    meta = None
+    try:
+        meta = await asyncio.to_thread(get_social_metadata, retry_url)
+    except Exception:
+        meta = None
+    if meta:
+        title = meta.get("title", "N/A")
+        _d = int(meta.get("duration_sec") or 0)
+        dur = f"{_d // 60}m {_d % 60:02d}s" if _d else "N/A"
+    else:
+        try:
+            title, dur = fetch_url_metadata(retry_url)
+        except Exception:
+            title, dur = "N/A", "N/A"
     _credit_cost = 1
     if meta:
         try:
@@ -7422,17 +8219,8 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 await query.answer(f"Selected {_qual}p" if _qual != "auto" else "Selected Auto")
                 try: await query.message.delete()
                 except Exception: pass
-                PREF_QUALITY[user_id] = _qual
-                _can = await acquire_slot()
-                if _can:
-                    try: await cached_download_and_send(context.bot, chat_id, user_id, _url2, 'video', t, 1, preferred_quality=_qual, meta=None)
-                    finally:
-                        await release_slot(); PREF_QUALITY.pop(user_id, None)
-                else:
-                    _pos2 = download_queue.qsize()+1
-                    await download_queue.put({'func': cached_download_and_send, 'args': (context.bot, chat_id, user_id, _url2, 'video', t), 'kwargs': {'credit_cost': 1, 'preferred_quality': _qual, 'meta': None}})
-                    _free2 = shutil.disk_usage(".").free // (1024*1024)
-                    await context.bot.send_message(chat_id=chat_id, text=t["server_busy"].format(active_downloads, MAX_CONCURRENT_SHORT, _free2, _pos2), parse_mode="Markdown", reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
+                _meta2, _cc2 = _yt_load_pending_meta(_url2)
+                asyncio.create_task(_yt_run_download(context.bot, chat_id, user_id, _url2, 'video', t, credit_cost=_cc2, meta=_meta2, preferred_quality=_qual, lang=lang))
                 return
             except Exception as e:
                 logger.error(f"qsel yt decode: {e}")
@@ -7449,6 +8237,13 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await query.answer(f"Selected {_qual}p" if _qual != "auto" else "Selected Auto")
         try: await query.message.delete()
         except Exception: pass
+        if _yt_is_youtube_url(_url2):
+            if _meta2 is None:
+                _meta2, _stored_cc = _yt_load_pending_meta(_url2)
+                if _cc2 == 1 and _stored_cc:
+                    _cc2 = _stored_cc
+            asyncio.create_task(_yt_run_download(context.bot, chat_id, user_id, _url2, 'video', t, credit_cost=_cc2, meta=_meta2, preferred_quality=_qual, lang=lang))
+            return
         PREF_QUALITY[user_id] = _qual
         _can = await acquire_slot()
         if _can:
@@ -7482,21 +8277,37 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             if not url:
                 await query.answer("This button expired - bot restarted. Send the link again.", show_alert=True)
                 return
+        _is_yt_fmt = _yt_is_youtube_url(url) if url else False
+        if _is_yt_fmt:
+            url = _yt_canonical_url(url)
+            _meta0, _credit_cost = _yt_load_pending_meta(url)
+            # Also check payload-key storage from older menus
+            if _meta0 is None:
+                _meta0 = PENDING_META.get(payload_key)
+            if _credit_cost == 1:
+                _credit_cost = PENDING_CREDIT_COST.get(payload_key, _credit_cost)
+            _yt_store_pending_meta(url, _meta0, _credit_cost)
+        else:
+            _credit_cost = PENDING_CREDIT_COST.pop(payload_key, 1)
+            _meta0 = PENDING_META.pop(payload_key, None)
         _save_pending_file()
-        _credit_cost = PENDING_CREDIT_COST.pop(payload_key, 1)
-        _meta0 = PENDING_META.pop(payload_key, None)
         await query.answer(t["checking_vault"])
-        await query.message.delete()
+        try: await query.message.delete()
+        except Exception:
+            if not _is_yt_fmt:
+                raise
         dl_type = 'video'
         if fmt_type == 'aud': dl_type='audio'
         elif fmt_type == 'img': dl_type='images'
         elif fmt_type == 'sub': dl_type='subtitles'
-        if dl_type == 'video' and ('youtube.com' in url.lower() or 'youtu.be' in url.lower()):
+        if dl_type == 'video' and _yt_is_youtube_url(url):
             PENDING_QUALITY_SELECT[payload_key] = {"url": url, "credit_cost": _credit_cost, "meta": _meta0}
             _save_pending_file()
-            _ytid2 = ""
-            try: _ytid2 = youtube_id_from_url(url) or ""
-            except Exception: _ytid2 = ""
+            _ytid2 = _yt_video_id(url) or ""
+            if not _ytid2:
+                try: _ytid2 = youtube_id_from_url(url) or ""
+                except Exception: _ytid2 = ""
+            _yt_store_pending_meta(url, _meta0, _credit_cost)
             if _ytid2:
                 _qsuffix = f"yt_{_ytid2}"
             else:
@@ -7507,6 +8318,9 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 [InlineKeyboardButton("240p", callback_data=f"qsel_240_{_qsuffix}"), InlineKeyboardButton("Auto (best)", callback_data=f"qsel_auto_{_qsuffix}")],
             ])
             await context.bot.send_message(chat_id=chat_id, text="🎞️ Select video quality:", reply_markup=_qkb)
+            return
+        if _is_yt_fmt:
+            asyncio.create_task(_yt_run_download(context.bot, chat_id, user_id, url, dl_type, t, credit_cost=_credit_cost, meta=_meta0, lang=lang))
             return
         ckey = await get_canonical_key(url, chat_id, context.bot)
         cache = load_json_file(CACHE_FILE)
@@ -7582,7 +8396,7 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             # V11: do NOT auto-download - show format + quality picker so user can choose
             try: _save_pending_file()
             except Exception: pass
-            await _resume_pending_link_to_format_menu(context.bot, chat_id, user_id, retry_url, t)
+            asyncio.create_task(_resume_pending_link_to_format_menu(context.bot, chat_id, user_id, retry_url, t)) if _yt_is_youtube_url(retry_url) else await _resume_pending_link_to_format_menu(context.bot, chat_id, user_id, retry_url, t)
             return
         await context.bot.send_message(chat_id=chat_id, text=t["refilled_send_again"].format(reward), reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
         return
@@ -7686,7 +8500,7 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             pending_single_links.pop(f"retry_{user_id}", None)
             try: _save_pending_file()
             except Exception: pass
-            await _resume_pending_link_to_format_menu(context.bot, chat_id, user_id, _retry_v, t)
+            asyncio.create_task(_resume_pending_link_to_format_menu(context.bot, chat_id, user_id, _retry_v, t)) if _yt_is_youtube_url(_retry_v) else await _resume_pending_link_to_format_menu(context.bot, chat_id, user_id, _retry_v, t)
             return
         if msg_start==0: 
             await query.message.reply_text(t["refilled_download"], reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
@@ -7832,7 +8646,7 @@ def run_telegram_bot():
         asyncio.create_task(queue_processor(app.bot))
         asyncio.create_task(state_sync_loop())
         await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
-        print(f"Bot started! {BOT_VERSION} Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
+        print(f"Bot started! V98-YT Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
         await asyncio.Event().wait()
     loop.run_until_complete(start_bot())
 
