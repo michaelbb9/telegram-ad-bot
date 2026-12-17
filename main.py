@@ -2688,7 +2688,7 @@ async def schedule_deletion(bot, chat_id, message_ids, delay):
         except: pass
 
 def fetch_url_metadata(url):
-    ydl_opts = {'quiet': True, 'no_warnings': True, 'skip_download': True}
+    ydl_opts = {'quiet': True, 'no_warnings': True, 'skip_download': True, 'socket_timeout': 15}
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -5926,6 +5926,33 @@ def _music_get_downloads_left(user_id):
     except Exception:
         return get_free_amount()
 
+
+# V97-FIX3: capped metadata for the format menu. get_social_metadata
+# (yt-dlp extract_info) had NO timeout, so a stalled YouTube lookup left
+# "Checking link..." forever and the format menu never appeared.
+# fetch_url_metadata ran SYNC on the event loop with no timeout, so if
+# it hung it froze the WHOLE bot. Now both are threaded + capped; on
+# timeout we return meta=None and the caller shows the menu with a
+# fallback title instead of hanging.
+META_FETCH_TIMEOUT = 60
+META_FALLBACK_TIMEOUT = 30
+async def _fetch_link_meta_for_menu(url):
+    meta = None
+    try:
+        meta = await asyncio.wait_for(asyncio.to_thread(get_social_metadata, url), timeout=META_FETCH_TIMEOUT)
+    except Exception:
+        meta = None
+    if meta:
+        title = meta.get("title", "N/A")
+        _d = int(meta.get("duration_sec") or 0)
+        dur = f"{_d // 60}m {_d % 60:02d}s" if _d else "N/A"
+        return meta, title, dur
+    try:
+        title, dur = await asyncio.wait_for(asyncio.to_thread(fetch_url_metadata, url), timeout=META_FALLBACK_TIMEOUT)
+    except Exception:
+        title, dur = "Media Link", "N/A"
+    return None, title, dur
+
 async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = update.message.text if update.message.text else ""
     user_id = update.message.from_user.id
@@ -6293,18 +6320,8 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
     url = extracted_urls[0]
     status_preview = await update.message.reply_text("🔍 Checking link...")
-    # PART 3: fetch metadata BEFORE the quality/format menu
-    meta = None
-    try:
-        meta = await asyncio.to_thread(get_social_metadata, url)
-    except Exception:
-        meta = None
-    if meta:
-        title = meta.get("title", "N/A")
-        _d = int(meta.get("duration_sec") or 0)
-        dur = f"{_d // 60}m {_d % 60:02d}s" if _d else "N/A"
-    else:
-        title, dur = fetch_url_metadata(url)
+    # PART 3: fetch metadata BEFORE the quality/format menu (V97-FIX3: capped)
+    meta, title, dur = await _fetch_link_meta_for_menu(url)
     try: await status_preview.delete()
     except: pass
     # PART 4: limits + credit cost (10 min / 200 MB defaults, >100 MB = 3 credits)
@@ -6485,7 +6502,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V97-FIX2"
+BOT_VERSION = "V97-FIX3"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
@@ -6898,20 +6915,7 @@ async def _cached_download_and_send_inner(bot, chat_id, user_id, url, dl_type, t
 async def _resume_pending_link_to_format_menu(bot, chat_id, user_id, retry_url, t):
     """V11: After refill, show Video/Audio/Images + quality picker instead of auto-downloading.
     Same menu as a fresh link send. Never calls cached_download_and_send directly."""
-    meta = None
-    try:
-        meta = await asyncio.to_thread(get_social_metadata, retry_url)
-    except Exception:
-        meta = None
-    if meta:
-        title = meta.get("title", "N/A")
-        _d = int(meta.get("duration_sec") or 0)
-        dur = f"{_d // 60}m {_d % 60:02d}s" if _d else "N/A"
-    else:
-        try:
-            title, dur = fetch_url_metadata(retry_url)
-        except Exception:
-            title, dur = "N/A", "N/A"
+    meta, title, dur = await _fetch_link_meta_for_menu(retry_url)  # V97-FIX3: capped
     _credit_cost = 1
     if meta:
         try:
@@ -7869,9 +7873,6 @@ try:
 except ValueError: API_ID = 0
 API_HASH = os.getenv("API_HASH", "").strip()
 BOT_API_LIMIT_BYTES = 49 * 1024 * 1024
-# V97-FIX2: hard cap on the WHOLE download+send for one link (download has
-# its own 420s, but the send had NO timeout - a stalled Bot API / MTProto
-# upload left "Fetching your video" forever, no error, and leaked the slot).
 MTPROTO = {"client": None, "loop": None, "ready": threading.Event(), "no_parse": None}
 
 def mtproto_limit_mb():
