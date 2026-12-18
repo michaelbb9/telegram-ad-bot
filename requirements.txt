@@ -1,9 +1,12 @@
-# V72 - from recent sources: yt-dlp 2026.07+ REQUIRES curl_cffi for anon IG (impersonate), yt-dlp rejects curl_cffi 0.16.x -> pin <0.16
+# V98-YT9 requirements
+# yt-dlp[default] ships yt-dlp-ejs solver scripts; [deno] ships a Deno binary
+# in the Python environment so YouTube JS/EJS does not depend on .deno/bin.
+# Keep yt-dlp current: default YouTube clients change frequently.
 python-telegram-bot>=20.0
 Flask>=2.0
 requests>=2.31
 imageio-ffmpeg>=0.4.8
-yt-dlp[default,curl-cffi]>=2026.07.04
+yt-dlp[default,curl-cffi,deno]>=2026.12.12
 beautifulsoup4>=4.12
 ytmusicapi>=1.0
 pyrogram>=2.0
