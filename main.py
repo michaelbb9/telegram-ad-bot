@@ -1,4 +1,14 @@
 # ============================================================
+# BOT V97-DIAG1 - V97 exact base + Telegram diagnostics ONLY.
+# Purpose: stop reading Render logs for the YouTube "Checking link" stall.
+# - Startup report sent to admin in Telegram (version/pid/yt-dlp/Deno/cookies/WARP).
+# - YouTube checking start + stall reports at 15/45/90/180/300/600s sent to admin.
+# - Report includes current stage, stage history, WARP proc/proxy socket, cookies/Deno files, recent logs.
+# - /ytdiag (aliases /diag /logs) sends current stage + recent logs to admin.
+# - No downloader, metadata card, client, proxy, cookie, or format behavior changed.
+# Deploy: rename to main.py on Render. Test one YouTube link and watch Telegram.
+# ============================================================
+# ============================================================
 # BOT V97 - FROM V96 + X MIXED CAROUSEL (fxtwitter) + MUSIC DOUBLE-TAP FIX (V84 IG was yt-dlp -> gallery-dl -> Instaloader only; carousels failed. V85 adds V73 Polaris GraphQL FIRST: /api/graphql + /api/v1/media/info + /graphql/query, curl_cffi chrome + WARP + csrftoken/LSD, carousel_media in order. Instaloader stays as fallback. FB/TikTok/YouTube/Music untouched)
 # STOP PATCHING V74/V75. This file is V35 exact, except for ONE isolated change:
 #  - YouTube ONLY: V51 method (web_embedded + WARP + impersonate), with DIRECT fallback if WARP fails.
@@ -77,6 +87,287 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
+# ===== V97-DIAG1: Telegram diagnostics (YouTube checking only) =====
+import collections as _diag_collections
+import socket as _diag_socket
+_DIAG_VERSION = "V97-DIAG1"
+_DIAG_BOOT_TIME = time.time()
+_DIAG_LOG = _diag_collections.deque(maxlen=250)
+_DIAG_LOCK = threading.Lock()
+_DIAG_STATE = {"active": False, "url": "", "video_id": "", "started": 0.0, "duration": 0.0,
+               "stage": "idle", "detail": "", "history": [], "user_id": None, "chat_id": None,
+               "result": "not run yet"}
+_DIAG_WATCH_THRESHOLDS = (15, 45, 90, 180, 300, 600)
+_DIAG_TASKS = set()
+
+def _diag_fire(coro):
+    try:
+        _task = asyncio.create_task(coro)
+        _DIAG_TASKS.add(_task)
+        _task.add_done_callback(_DIAG_TASKS.discard)
+        return _task
+    except Exception:
+        return None
+
+class _DiagLogHandler(logging.Handler):
+    def emit(self, record):
+        try:
+            _msg = self.format(record)
+            with _DIAG_LOCK:
+                _DIAG_LOG.append((time.time(), _msg[:700]))
+        except Exception:
+            pass
+
+try:
+    _diag_root_logger = logging.getLogger()
+    if not any(isinstance(_h, _DiagLogHandler) for _h in _diag_root_logger.handlers):
+        _diag_handler = _DiagLogHandler(level=logging.INFO)
+        _diag_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        _diag_root_logger.addHandler(_diag_handler)
+except Exception:
+    pass
+
+def _diag_mask(_text):
+    try:
+        _s = str(_text or "")
+        _s = re.sub(r"\b\d{8,}:[A-Za-z0-9_-]{30,}\b", "[telegram-token-hidden]", _s)
+        _s = re.sub(r"((?:https?|socks5h?)://)[^/@\s:]+:[^/@\s]+@", r"\1[hidden]@", _s)
+        for _k in ("YTDLP_PROXY", "YT_PROXY"):
+            _v = (os.getenv(_k, "") or "").strip()
+            if _v and _v in _s:
+                _s = _s.replace(_v, "[env-proxy-hidden]")
+        return _s
+    except Exception:
+        return str(_text or "")
+
+def _diag_is_youtube(url):
+    try:
+        _u = (url or "").lower()
+        return "youtube.com" in _u or "youtu.be" in _u or "music.youtube.com" in _u
+    except Exception:
+        return False
+
+def _diag_video_id(url):
+    try:
+        _m = re.search(r"(?:youtu\.be/|youtube\.com/(?:watch\?(?:[^#\s]*&)?v=|shorts/|live/|embed/)|music\.youtube\.com/watch\?(?:[^#\s]*&)?v=)([A-Za-z0-9_-]{11})", url or "")
+        return _m.group(1) if _m else ""
+    except Exception:
+        return ""
+
+def _diag_stage(stage, detail=""):
+    try:
+        with _DIAG_LOCK:
+            if not _DIAG_STATE.get("active"):
+                return
+            _elapsed = time.time() - float(_DIAG_STATE.get("started") or time.time())
+            _DIAG_STATE["stage"] = str(stage or "")
+            _DIAG_STATE["detail"] = _diag_mask(detail)[:500]
+            _line = f"+{_elapsed:.1f}s {stage}"
+            if detail:
+                _line += f" | {_diag_mask(detail)[:300]}"
+            _DIAG_STATE["history"] = (list(_DIAG_STATE.get("history") or []) + [_line])[-80:]
+        logger.info("[DIAG] %s %s", stage, _diag_mask(detail)[:300])
+    except Exception:
+        pass
+
+def _diag_begin(url, user_id, chat_id):
+    try:
+        with _DIAG_LOCK:
+            _DIAG_STATE.update({"active": True, "url": str(url or ""), "video_id": _diag_video_id(url),
+                                "started": time.time(), "duration": 0.0, "stage": "checking started",
+                                "detail": "", "history": ["+0.0s checking started"],
+                                "user_id": user_id, "chat_id": chat_id, "result": "running"})
+    except Exception:
+        pass
+
+def _diag_end(result):
+    try:
+        with _DIAG_LOCK:
+            _started = float(_DIAG_STATE.get("started") or 0)
+            _DIAG_STATE["duration"] = max(0.0, time.time() - _started) if _started else 0.0
+            _DIAG_STATE["active"] = False
+            _DIAG_STATE["stage"] = "checking finished"
+            _DIAG_STATE["result"] = str(result or "")
+            _DIAG_STATE["history"] = (list(_DIAG_STATE.get("history") or []) + [f"+{_DIAG_STATE['duration']:.1f}s checking finished | {result}"])[-80:]
+    except Exception:
+        pass
+
+def _diag_file_info(path):
+    try:
+        if os.path.exists(path):
+            _st = os.stat(path)
+            _age_h = max(0.0, (time.time() - _st.st_mtime) / 3600.0)
+            return f"yes size={_st.st_size} age={_age_h:.1f}h"
+        return "missing"
+    except Exception as e:
+        return f"error {type(e).__name__}: {e}"
+
+def _diag_proxy_kind():
+    try:
+        _proxy = globals().get("_WARP_PROXY")
+        _env_proxy = (os.getenv("YTDLP_PROXY", "") or os.getenv("YT_PROXY", "") or "").strip()
+        if not _proxy:
+            return "none"
+        if _env_proxy and _proxy == _env_proxy:
+            return "env proxy (hidden)"
+        if "127.0.0.1:25345" in str(_proxy):
+            return "local WARP 127.0.0.1:25345"
+        return "other proxy (hidden)"
+    except Exception:
+        return "unknown"
+
+def _diag_proxy_socket():
+    try:
+        _proxy = str(globals().get("_WARP_PROXY") or "")
+        if "127.0.0.1:25345" not in _proxy:
+            return "not local WARP"
+        _sock = _diag_socket.create_connection(("127.0.0.1", 25345), timeout=2)
+        try:
+            return "open"
+        finally:
+            _sock.close()
+    except Exception as e:
+        return f"closed/error {type(e).__name__}: {e}"
+
+def _diag_snapshot(reason=""):
+    try:
+        with _DIAG_LOCK:
+            _state = dict(_DIAG_STATE)
+            _history = list(_state.get("history") or [])
+            _logs = list(_DIAG_LOG)
+        _now = time.time()
+        _elapsed = (_now - float(_state.get("started") or _now)) if _state.get("active") else float(_state.get("duration") or 0)
+        try:
+            _ytdlp_ver = getattr(getattr(yt_dlp, "version", None), "__version__", "unknown")
+        except Exception:
+            _ytdlp_ver = "unknown"
+        try:
+            _free_mb = shutil.disk_usage(".").free // (1024 * 1024)
+        except Exception:
+            _free_mb = "unknown"
+        _proc = globals().get("_WARP_PROC")
+        try:
+            _proc_txt = f"pid={_proc.pid} poll={_proc.poll()}" if _proc is not None else "none"
+        except Exception as e:
+            _proc_txt = f"error {type(e).__name__}: {e}"
+        try:
+            _queue_txt = globals().get("download_queue").qsize()
+        except Exception:
+            _queue_txt = "unknown"
+        _base_dir = os.path.dirname(os.path.abspath(__file__))
+        _lines = [
+            f"🧪 YouTube diagnostics {_DIAG_VERSION}",
+            f"Reason: {reason or 'manual'}",
+            f"Time: {time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(_now))}",
+            f"Process: pid={os.getpid()} threads={threading.active_count()} uptime={_now - _DIAG_BOOT_TIME:.0f}s host={_diag_socket.gethostname()}",
+            f"Render: service={os.getenv('RENDER_SERVICE_NAME') or 'unknown'} instance={os.getenv('RENDER_INSTANCE_ID') or 'unknown'}",
+            f"Checking: active={bool(_state.get('active'))} elapsed={_elapsed:.1f}s result={_state.get('result')}",
+            f"Stage: {_state.get('stage')}",
+        ]
+        if _state.get("detail"):
+            _lines.append(f"Detail: {_state.get('detail')}")
+        _lines += [
+            f"Video: {_state.get('video_id') or 'unknown'} user={_state.get('user_id')} chat={_state.get('chat_id')}",
+            f"URL: {_state.get('url') or 'none'}",
+            f"Python: {sys.version.split()[0]} yt-dlp: {_ytdlp_ver}",
+            f"Deno: which={shutil.which('deno') or 'not found'} file={_diag_file_info(os.path.join(_base_dir, '.deno', 'bin', 'deno'))}",
+            f"Cookies: {_diag_file_info('cookies.txt')}",
+            f"WARP env: ENABLE_WARP={os.getenv('ENABLE_WARP', '1')} env_proxy_set={bool((os.getenv('YTDLP_PROXY') or os.getenv('YT_PROXY') or '').strip())}",
+            f"WARP proxy: {_diag_proxy_kind()} socket={_diag_proxy_socket()} proc={_proc_txt}",
+            f"WARP files: wgcf={_diag_file_info(os.path.join(_base_dir, '.warp', 'bin', 'wgcf'))}; wireproxy={_diag_file_info(os.path.join(_base_dir, '.warp', 'bin', 'wireproxy'))}; conf={_diag_file_info(os.path.join(_base_dir, '.warp', 'bin', 'wireproxy.conf'))}",
+            f"Disk free: {_free_mb}MB downloads={globals().get('active_downloads', 'unknown')} queue={_queue_txt}",
+            f"MTProto env: API_ID_set={bool(globals().get('API_ID'))} API_HASH_set={bool(globals().get('API_HASH'))}",
+            "",
+            "Stage history:",
+        ]
+        _lines += (_history[-30:] or ["none"])
+        _keys = ("[diag]", "warp", "deno", "youtube", "yt-dlp", "metadata", "get_social_metadata",
+                 "fetch_url_metadata", "conflict", "error", "warning", "traceback", "bot started")
+        _picked = [_m for _ts, _m in _logs if any(_k in _m.lower() for _k in _keys)]
+        if not _picked:
+            _picked = [_m for _ts, _m in _logs[-20:]]
+        _lines += ["", "Recent relevant logs:"]
+        _lines += [str(_m)[:240] for _m in _picked[-35:]] or ["none captured yet"]
+        return _diag_mask("\n".join(_lines))[:3900]
+    except Exception:
+        return _diag_mask(f"🧪 YouTube diagnostics {_DIAG_VERSION}\nSnapshot failed:\n" + traceback.format_exc()[-1800:])[:3900]
+
+async def _diag_send(bot, text, chat_id=None):
+    try:
+        _target = chat_id if chat_id is not None else globals().get("ADMIN_ID")
+        if not _target:
+            return False
+        _text = _diag_mask(text)
+        for _i in range(0, len(_text), 3900):
+            await asyncio.wait_for(bot.send_message(chat_id=_target, text=_text[_i:_i + 3900]), timeout=10)
+        return True
+    except Exception as e:
+        try:
+            logger.warning("[DIAG] Telegram diagnostic send failed: %s: %s", type(e).__name__, str(e)[:200])
+        except Exception:
+            pass
+        return False
+
+async def _diag_report(bot, reason, chat_id=None):
+    try:
+        _text = await asyncio.to_thread(_diag_snapshot, reason)
+    except Exception:
+        _text = _diag_snapshot(reason)
+    return await _diag_send(bot, _text, chat_id=chat_id)
+
+async def _diag_watchdog(bot, chat_id, status_msg, started, done_event, user_id=None):
+    _sent = set()
+    _last_edit = 0.0
+    try:
+        while not done_event.is_set():
+            _elapsed = time.time() - started
+            if _elapsed > 660:
+                break
+            if status_msg is not None and _elapsed >= 15 and time.time() - _last_edit >= 15:
+                _last_edit = time.time()
+                try:
+                    with _DIAG_LOCK:
+                        _stage = str(_DIAG_STATE.get("stage") or "")
+                    _edit_text = f"🔍 Checking link... ({_DIAG_VERSION})\n⏱ {int(_elapsed)}s"
+                    if user_id == globals().get("ADMIN_ID") and _stage:
+                        _edit_text += f"\nStage: {_stage[:120]}"
+                    await asyncio.wait_for(status_msg.edit_text(_edit_text), timeout=8)
+                except Exception as e:
+                    logger.warning("[DIAG] checking edit failed: %s: %s", type(e).__name__, str(e)[:160])
+            for _th in _DIAG_WATCH_THRESHOLDS:
+                if _elapsed >= _th and _th not in _sent:
+                    _sent.add(_th)
+                    await _diag_report(bot, f"YouTube checking still running after {_th}s", chat_id=globals().get("ADMIN_ID"))
+            try:
+                await asyncio.wait_for(done_event.wait(), timeout=1)
+            except Exception:
+                pass
+    except asyncio.CancelledError:
+        return
+    except Exception as e:
+        try:
+            logger.warning("[DIAG] watchdog failed: %s: %s", type(e).__name__, str(e)[:200])
+        except Exception:
+            pass
+
+async def _diag_startup_report(bot):
+    try:
+        await asyncio.sleep(4)
+        await _diag_report(bot, "bot startup", chat_id=globals().get("ADMIN_ID"))
+    except asyncio.CancelledError:
+        return
+    except Exception:
+        pass
+
+async def ytdiag_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        if not update.effective_user or update.effective_user.id != ADMIN_ID:
+            return
+        await _diag_report(context.bot, "manual /ytdiag", chat_id=update.effective_chat.id if update.effective_chat else ADMIN_ID)
+    except Exception as e:
+        logger.warning("[DIAG] /ytdiag failed: %s: %s", type(e).__name__, str(e)[:200])
+# ===== END V97-DIAG1 Telegram diagnostics =====
+
 # ===== Deno on PATH (for yt-dlp YouTube support) =====
 _DENO_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".deno", "bin")
 if os.path.isdir(_DENO_BIN):
@@ -93,15 +384,18 @@ def _ensure_warp():
     """V51: Start free Cloudflare WARP proxy if ENABLE_WARP=1 (default ON). Returns proxy URL or None."""
     global _WARP_PROC, _WARP_PROXY
     if _WARP_PROXY:
+        _diag_stage("warp: cached proxy returned", f"kind={'local' if '127.0.0.1' in str(_WARP_PROXY) else 'env/other'} proc_poll={_WARP_PROC.poll() if _WARP_PROC else None}")
         return _WARP_PROXY
     try:
         if os.getenv("ENABLE_WARP", "1").strip() not in ("1", "true", "yes", "on"):
             logger.info("V51: WARP disabled via ENABLE_WARP=0")
+            _diag_stage("warp: disabled by ENABLE_WARP")
             return None
         # If user set a paid residential proxy, it takes priority over WARP
         _user_proxy = (os.getenv("YTDLP_PROXY", "") or os.getenv("YT_PROXY", "") or "").strip()
         if _user_proxy:
             logger.info(f"V51: Using user proxy YTDLP_PROXY, skipping WARP")
+            _diag_stage("warp: env proxy selected")
             _WARP_PROXY = _user_proxy
             return _WARP_PROXY
         import subprocess as _sp3, urllib.request, tarfile
@@ -113,14 +407,17 @@ def _ensure_warp():
         if not os.path.isfile(_wgcf):
             try:
                 logger.info("V51: Downloading wgcf for WARP...")
+                _diag_stage("warp: downloading wgcf")
                 urllib.request.urlretrieve("https://github.com/ViRb3/wgcf/releases/download/v2.2.31/wgcf_2.2.31_linux_amd64", _wgcf)
                 os.chmod(_wgcf, 0o755)
             except Exception as e:
                 logger.warning(f"V51: wgcf download failed: {e}")
+                _diag_stage("warp: wgcf download failed", f"{type(e).__name__}: {e}")
                 return None
         if not os.path.isfile(_wireproxy):
             try:
                 logger.info("V51: Downloading wireproxy for WARP...")
+                _diag_stage("warp: downloading wireproxy")
                 _tgz = os.path.join(_bin_dir, "wireproxy.tar.gz")
                 urllib.request.urlretrieve("https://github.com/windtf/wireproxy/releases/download/v1.1.2/wireproxy_linux_amd64.tar.gz", _tgz)
                 with tarfile.open(_tgz, "r:gz") as _tf:
@@ -131,16 +428,21 @@ def _ensure_warp():
                     os.chmod(_wireproxy, 0o755)
             except Exception as e:
                 logger.warning(f"V51: wireproxy download failed: {e}")
+                _diag_stage("warp: wireproxy download failed", f"{type(e).__name__}: {e}")
                 return None
         # Generate WARP profile if missing
         _conf = os.path.join(_bin_dir, "wireproxy.conf")
         if not os.path.isfile(_conf):
             try:
                 logger.info("V51: Registering free WARP identity (wgcf register)...")
+                _diag_stage("warp: wgcf register starting")
                 _env = dict(os.environ); _env["WGCF_PROFILE"] = os.path.join(_bin_dir, "wgcf-profile.conf")
                 # wgcf register creates account + profile
                 _r1 = _sp3.run([_wgcf, "register", "--accept-tos"], capture_output=True, text=True, timeout=60, cwd=_bin_dir)
+                _diag_stage("warp: wgcf register returned", f"rc={_r1.returncode} stderr={(_r1.stderr or '')[:160]}")
+                _diag_stage("warp: wgcf generate starting")
                 _r2 = _sp3.run([_wgcf, "generate"], capture_output=True, text=True, timeout=60, cwd=_bin_dir)
+                _diag_stage("warp: wgcf generate returned", f"rc={_r2.returncode} stderr={(_r2.stderr or '')[:160]}")
                 _prof = os.path.join(_bin_dir, "wgcf-profile.conf")
                 if os.path.isfile(_prof):
                     with open(_prof) as _f: _pc = _f.read()
@@ -148,35 +450,46 @@ def _ensure_warp():
                         _f.write(_pc)
                         _f.write("\n[Socks5]\nBindAddress = 127.0.0.1:25344\n\n[http]\nBindAddress = 127.0.0.1:25345\n")
                     logger.info("V51: WARP profile generated")
+                    _diag_stage("warp: profile generated")
                 else:
                     logger.warning(f"V51: wgcf generate failed: {_r2.stdout[:200]} {_r2.stderr[:200]}")
+                    _diag_stage("warp: profile missing after generate")
                     return None
             except Exception as e:
                 logger.warning(f"V51: WARP register failed: {e}")
+                _diag_stage("warp: register/generate failed", f"{type(e).__name__}: {e}")
                 return None
         # Start wireproxy in background
         try:
             if _WARP_PROC is None or _WARP_PROC.poll() is not None:
+                _diag_stage("warp: starting wireproxy")
                 _WARP_PROC = _sp3.Popen([_wireproxy, "-c", _conf], stdout=_sp3.DEVNULL, stderr=_sp3.DEVNULL)
                 import time as _t3
                 _t3.sleep(2)
+                _diag_stage("warp: wireproxy started, testing proxy", f"pid={_WARP_PROC.pid} poll={_WARP_PROC.poll()}")
                 # Test proxy works: try to fetch via proxy
                 try:
                     import requests as _rq3
                     _test = _rq3.get("https://www.cloudflare.com/cdn-cgi/trace", proxies={"http": "http://127.0.0.1:25345", "https": "http://127.0.0.1:25345"}, timeout=10)
                     if _test.status_code == 200 and "warp=on" in _test.text.lower():
                         logger.info("V51: WARP ON - egress via Cloudflare WARP, warp=on")
+                        _diag_stage("warp: proxy test warp=on")
                     else:
                         logger.info(f"V51: WARP proxy responding, trace warp check: {_test.text[:200]}")
+                        _diag_stage("warp: proxy test responded without warp=on", f"status={_test.status_code} body={_test.text[:160]}")
                 except Exception as _e3:
                     logger.warning(f"V51: WARP proxy test failed: {_e3} - will still try yt-dlp via proxy")
+                    _diag_stage("warp: proxy test failed, proxy still set", f"{type(_e3).__name__}: {_e3}")
                 _WARP_PROXY = "http://127.0.0.1:25345"
+                _diag_stage("warp: local proxy returned", f"proc_poll={_WARP_PROC.poll() if _WARP_PROC else None}")
                 return _WARP_PROXY
         except Exception as e:
             logger.warning(f"V51: wireproxy start failed: {e}")
+            _diag_stage("warp: wireproxy start failed", f"{type(e).__name__}: {e}")
             return None
     except Exception as e:
         logger.warning(f"V51: _ensure_warp failed: {e}")
+        _diag_stage("warp: ensure failed", f"{type(e).__name__}: {e}")
     return None
 
 def _yt_proxy():
@@ -207,11 +520,16 @@ def _yt_ydl_opts_for_youtube(base_opts=None):
         "quiet": True, "no_warnings": True,
     })
     # V51: WARP proxy for yt-dlp (if available) - fixes datacenter IP block
+    _diag_stage("youtube opts: resolving proxy", "clients=web_embedded,tv,android_vr,web,mweb,ios,android po_token=auto")
     try:
         _proxy = _yt_proxy()
         if _proxy:
             o["proxy"] = _proxy
-    except Exception:
+            _diag_stage("youtube opts: proxy set", "local WARP" if "127.0.0.1" in str(_proxy) else "env/other proxy")
+        else:
+            _diag_stage("youtube opts: no proxy, direct")
+    except Exception as _diag_e:
+        _diag_stage("youtube opts: proxy resolve failed", f"{type(_diag_e).__name__}: {_diag_e}")
         pass
     return o
 
@@ -2073,14 +2391,20 @@ def get_social_metadata(link):
         # V76: YouTube ONLY uses V51 opts. Everything else uses V35 plain opts exactly as before.
         _is_yt76 = ("youtube.com" in (link or "").lower() or "youtu.be" in (link or "").lower())
         if _is_yt76:
+            _diag_stage("metadata: building YouTube opts")
             ydl_meta_opts = _yt_ydl_opts_for_youtube({"skip_download": True, "noplaylist": True})
             try:
                 if os.path.exists("cookies.txt"): ydl_meta_opts["cookiefile"] = "cookies.txt"
             except Exception: pass
+            _diag_stage("metadata: opts ready", f"proxy={'yes' if ydl_meta_opts.get('proxy') else 'no'} cookies={'yes' if ydl_meta_opts.get('cookiefile') else 'no'}")
         else:
             ydl_meta_opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True}
+        if _is_yt76:
+            _diag_stage("metadata: extract_info starting")
         with yt_dlp.YoutubeDL(ydl_meta_opts) as ydl:
             info = ydl.extract_info(link, download=False)
+        if _is_yt76:
+            _diag_stage("metadata: extract_info returned", f"info={'yes' if info else 'none'} formats={len(info.get('formats') or []) if isinstance(info, dict) else 'n/a'} title={str(info.get('title') or '')[:100] if isinstance(info, dict) else ''}")
         if not info:
             return None
         if isinstance(info, dict) and info.get("entries"):
@@ -2111,6 +2435,11 @@ def get_social_metadata(link):
         }
     except Exception as e:
         logger.warning(f"get_social_metadata: {e}")
+        try:
+            if "youtube.com" in (link or "").lower() or "youtu.be" in (link or "").lower():
+                _diag_stage("metadata: extract_info failed", f"{type(e).__name__}: {str(e)[:350]}")
+        except Exception:
+            pass
         return None
 
 def format_social_metadata(meta):
@@ -2685,7 +3014,10 @@ async def schedule_deletion(bot, chat_id, message_ids, delay):
 
 def fetch_url_metadata(url):
     ydl_opts = {'quiet': True, 'no_warnings': True, 'skip_download': True}
+    _diag_yt_fb = _diag_is_youtube(url)
     try:
+        if _diag_yt_fb:
+            _diag_stage("fallback metadata: extract_info starting", "plain direct opts, no WARP, no cookies, synchronous")
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
             if 'entries' in info and info['entries']: info = info['entries'][0]
@@ -2693,8 +3025,13 @@ def fetch_url_metadata(url):
             duration = info.get('duration', 0)
             mins, secs = divmod(duration, 60)
             dur = f"{mins}m {secs}s" if mins else f"{secs}s"
+            if _diag_yt_fb:
+                _diag_stage("fallback metadata: extract_info returned", f"title={title!r} dur={dur!r}")
             return title, dur
-    except: return "Media Link", "N/A"
+    except Exception as e:
+        if _diag_yt_fb:
+            _diag_stage("fallback metadata: extract_info failed", f"{type(e).__name__}: {str(e)[:350]}")
+        return "Media Link", "N/A"
 
 def scrape_html_images(url, cookiefile=None):
     headers = {'User-Agent': 'Mozilla/5.0'}
@@ -6271,21 +6608,52 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await update.message.reply_text(t["batch_detected"].format(len(extracted_urls)), reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
         return
     url = extracted_urls[0]
-    status_preview = await update.message.reply_text("🔍 Checking link...")
+    _diag_yt = _diag_is_youtube(url)
+    _diag_started = time.time()
+    _diag_done = None
+    _diag_watch_task = None
+    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG1)" if _diag_yt else "🔍 Checking link...")
+    if _diag_yt:
+        _diag_begin(url, user_id, chat_id)
+        _diag_done = asyncio.Event()
+        _diag_watch_task = asyncio.create_task(_diag_watchdog(context.bot, chat_id, status_preview, _diag_started, _diag_done, user_id=user_id))
+        _diag_fire(_diag_send(context.bot, f"🧪 {_DIAG_VERSION} YouTube checking started\nVideo: {_diag_video_id(url) or 'unknown'}\nURL: {url}\nStage: metadata\nAutomatic stall reports will come here. Send /ytdiag when the bot is responsive for current stage + recent logs."))
     # PART 3: fetch metadata BEFORE the quality/format menu
     meta = None
     try:
+        if _diag_yt:
+            _diag_stage("checking: awaiting get_social_metadata thread")
         meta = await asyncio.to_thread(get_social_metadata, url)
-    except Exception:
+        if _diag_yt:
+            _diag_stage("checking: get_social_metadata returned", f"meta={'yes' if meta else 'none'} elapsed={time.time() - _diag_started:.1f}s")
+    except Exception as _diag_e:
+        if _diag_yt:
+            _diag_stage("checking: get_social_metadata raised", f"{type(_diag_e).__name__}: {str(_diag_e)[:350]}")
         meta = None
     if meta:
         title = meta.get("title", "N/A")
         _d = int(meta.get("duration_sec") or 0)
         dur = f"{_d // 60}m {_d % 60:02d}s" if _d else "N/A"
     else:
+        if _diag_yt:
+            _diag_stage("checking: entering synchronous fetch_url_metadata fallback", "watchdog cannot run until this returns")
+            await _diag_report(context.bot, "metadata returned None; entering synchronous fallback", chat_id=ADMIN_ID)
         title, dur = fetch_url_metadata(url)
+        if _diag_yt:
+            _diag_stage("checking: fetch_url_metadata returned", f"title={title!r} dur={dur!r} elapsed={time.time() - _diag_started:.1f}s")
     try: await status_preview.delete()
     except: pass
+    if _diag_yt:
+        _diag_elapsed = time.time() - _diag_started
+        if _diag_done is not None:
+            _diag_done.set()
+        if _diag_watch_task is not None:
+            _diag_watch_task.cancel()
+        _diag_end("meta ok" if meta else "fallback used")
+        if _diag_elapsed >= 15 or not meta:
+            _diag_fire(_diag_report(context.bot, "YouTube checking finished", chat_id=ADMIN_ID))
+        else:
+            _diag_fire(_diag_send(context.bot, f"✅ {_DIAG_VERSION} YouTube checking done in {_diag_elapsed:.1f}s\nTitle: {str((meta or {}).get('title') or title)[:160]}\nPlatform: {(meta or {}).get('platform', 'unknown')}\nDuration: {dur}"))
     # PART 4: limits + credit cost (10 min / 200 MB defaults, >100 MB = 3 credits)
     _credit_cost = 1
     if meta:
@@ -6464,7 +6832,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V97"
+BOT_VERSION = "V97-DIAG1"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
@@ -7732,8 +8100,9 @@ async def on_telegram_error(update, context):
             _conflict_warned["ts"] = now
             logger.error(f"TELEGRAM CONFLICT: duplicate instance polling: {err}")
             try:
-                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V95). Then restart this one.")
+                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG1). Then restart this one.")
             except Exception: pass
+            await _diag_report(context.bot, "telegram polling conflict / duplicate instance", chat_id=ADMIN_ID)
         return
     if err is not None: logger.error(f"Update error: {err}")
 
@@ -7745,7 +8114,7 @@ def run_telegram_bot():
         app = Application.builder().token(BOT_TOKEN).build()
         try:
             from telegram import BotCommand
-            await app.bot.set_my_commands([BotCommand("start", "Start bot"), BotCommand("filetolink", "Create a File-to-Link"), BotCommand("language", "Choose language"), BotCommand("stats", "View download balance")])
+            await app.bot.set_my_commands([BotCommand("start", "Start bot"), BotCommand("filetolink", "Create a File-to-Link"), BotCommand("language", "Choose language"), BotCommand("stats", "View download balance"), BotCommand("ytdiag", "YouTube diagnostics")])
         except Exception as e: logger.warning(f"Could not set bot menu commands: {e}")
         app.add_handler(CommandHandler("start", start))
         app.add_handler(CommandHandler("filetolink", file_to_link_command))
@@ -7753,6 +8122,9 @@ def run_telegram_bot():
         app.add_handler(CommandHandler("language", language_command))
         app.add_handler(CommandHandler("stats", stats))
         app.add_handler(CommandHandler("status", status_command))
+        app.add_handler(CommandHandler("ytdiag", ytdiag_command))
+        app.add_handler(CommandHandler("diag", ytdiag_command))
+        app.add_handler(CommandHandler("logs", ytdiag_command))
         app.add_handler(CommandHandler("testad", test_ad_command))
         app.add_handler(CommandHandler("adinfo", ad_info_command))
         app.add_handler(CommandHandler("tokencheck", tokencheck_command))
@@ -7782,7 +8154,8 @@ def run_telegram_bot():
         asyncio.create_task(queue_processor(app.bot))
         asyncio.create_task(state_sync_loop())
         await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
-        print(f"Bot started! V25 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
+        _diag_fire(_diag_startup_report(app.bot))
+        print(f"Bot started! V97-DIAG1 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
         await asyncio.Event().wait()
     loop.run_until_complete(start_bot())
 
