@@ -1,5 +1,5 @@
 # ============================================================
-# BOT V97-DIAG9+WEB32 - DIAG9+WEB + last-round HLS/POT ways + warnings.
+# BOT V97-DIAG9+WEB2 - DIAG9+WEB + last-round HLS/POT ways + warnings.
 # Evidence: Gmail video qUHfgH6y8G0 (49s, not a Short) fails every probe
 # formats=0 or storyboard-only 4, including plain web/tv/mweb round, while
 # Katana Short downloaded 1080p in 10.9s on the same service. Bot hid
@@ -13,7 +13,19 @@
 # Metadata, other platforms, cache, quality choice unchanged.
 # ============================================================
 # ============================================================
-# BOT V97-DIAG9+WEB3 - DIAG9+WEB2 + qjs puzzle room 64MB -> 160MB.
+# BOT V97-DIAG9+WEB4 - DIAG9+WEB3 + real PO-token maker in POT round.
+# Evidence WEB3: qjs used 124-140MB, puzzle no longer the blocker; tv and
+# mweb warn formats skipped missing URL (SABR), web only images, embed
+# disabled by owner, no-cookies ways bot-blocked. fetch_pot=auto did
+# nothing because no PO-token provider is installed.
+# Fix (YouTube video only, only when no candidate): lazily download the
+# small Rust bgutil-pot binary + plugin zip from GitHub releases, load the
+# plugin, and pass cli_path in mweb/web/tv POT attempts. Also drop the
+# slow tv/mweb repeats from the web round; POT round tries them with pass.
+# Working DIAG9 ways, metadata, other platforms, cache unchanged.
+# ============================================================
+# ============================================================
+# BOT V97-DIAG9+WEB4 - DIAG9+WEB2 + qjs puzzle room 64MB -> 160MB.
 # Evidence WEB2 warn lines, Gmail video qUHfgH6y8G0: no-cookies ways say
 # "Sign in to confirm you're not a bot"; web_embedded cookies says owner
 # disabled playback on other websites; tv_samsung_qjs_cookies says
@@ -24,7 +36,7 @@
 # Working DIAG9 ways, metadata, other platforms, cache unchanged.
 # ============================================================
 # ============================================================
-# BOT V97-DIAG9+WEB3 - exact DIAG9 working base + one small YouTube fix.
+# BOT V97-DIAG9+WEB4 - exact DIAG9 working base + one small YouTube fix.
 # Evidence: Katana 9BBwSCiBX98 fails on DIAG12 and on DIAG9 the same way.
 # Checking/metadata ok (formats=4, storyboard only), visionos formats=0,
 # android_vr formats=0, meta_clients formats=4, web_embedded/tv_samsung
@@ -229,7 +241,7 @@ logger = logging.getLogger(__name__)
 # ===== V97-DIAG1: Telegram diagnostics (YouTube checking only) =====
 import collections as _diag_collections
 import socket as _diag_socket
-_DIAG_VERSION = "V97-DIAG9+WEB3"
+_DIAG_VERSION = "V97-DIAG9+WEB4"
 _DIAG_BOOT_TIME = time.time()
 _DIAG_LOG = _diag_collections.deque(maxlen=250)
 _DIAG_LOCK = threading.Lock()
@@ -709,6 +721,79 @@ def _ensure_qjs():
     except Exception as e:
         logger.warning(f"DIAG8: _ensure_qjs failed: {e}")
         _diag_stage("quickjs: ensure failed", f"{type(e).__name__}: {str(e)[:300]}")
+        return None
+# ===== DIAG9+WEB4: small Rust PO-token maker (bgutil-pot) =====
+_BGUTIL_POT_PATH = None
+def _ensure_bgutil_pot():
+    """Download bgutil-pot binary + yt-dlp plugin zip if missing, load the
+    plugin, return binary path or None. Only called in the POT round."""
+    global _BGUTIL_POT_PATH
+    try:
+        if _BGUTIL_POT_PATH and os.path.isfile(_BGUTIL_POT_PATH):
+            return _BGUTIL_POT_PATH
+        import platform as _plat_pot
+        if (_plat_pot.machine() or "").lower() not in ("x86_64", "amd64"):
+            _diag_stage("bgutil: unsupported machine", _plat_pot.machine() or "unknown")
+            return None
+        _base = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".bgutil_pot")
+        _bin = os.path.join(_base, "bgutil-pot")
+        _plugin_root = os.path.join(_base, "plugin")
+        os.makedirs(_base, exist_ok=True)
+        if not (os.path.isfile(_bin) and os.path.getsize(_bin) > 1000000):
+            _diag_stage("bgutil: downloading binary", "bgutil-pot-linux-x86_64")
+            _tmp = _bin + ".tmp"
+            with requests.get("https://github.com/jim60105/bgutil-ytdlp-pot-provider-rs/releases/latest/download/bgutil-pot-linux-x86_64", stream=True, timeout=60) as _resp:
+                _resp.raise_for_status()
+                with open(_tmp, "wb") as _fh:
+                    for _chunk in _resp.iter_content(chunk_size=65536):
+                        if _chunk:
+                            _fh.write(_chunk)
+            if os.path.getsize(_tmp) <= 1000000:
+                _diag_stage("bgutil: binary download invalid", f"size={os.path.getsize(_tmp)}")
+                try: os.remove(_tmp)
+                except Exception: pass
+                return None
+            os.replace(_tmp, _bin)
+        os.chmod(_bin, 0o755)
+        def _find_plugin_parent():
+            for _root, _dirs, _files in os.walk(_plugin_root):
+                if os.path.basename(_root) == "yt_dlp_plugins":
+                    return os.path.dirname(_root)
+            return None
+        _parent = _find_plugin_parent() if os.path.isdir(_plugin_root) else None
+        if not _parent:
+            _diag_stage("bgutil: downloading plugin", "bgutil-ytdlp-pot-provider-rs.zip")
+            _zip_path = os.path.join(_base, "plugin.zip")
+            with requests.get("https://github.com/jim60105/bgutil-ytdlp-pot-provider-rs/releases/latest/download/bgutil-ytdlp-pot-provider-rs.zip", stream=True, timeout=60) as _resp:
+                _resp.raise_for_status()
+                with open(_zip_path, "wb") as _fh:
+                    for _chunk in _resp.iter_content(chunk_size=65536):
+                        if _chunk:
+                            _fh.write(_chunk)
+            import zipfile as _zip_pot
+            os.makedirs(_plugin_root, exist_ok=True)
+            with _zip_pot.ZipFile(_zip_path) as _zf:
+                _zf.extractall(_plugin_root)
+            _parent = _find_plugin_parent()
+            if not _parent:
+                _diag_stage("bgutil: plugin layout not found", _plugin_root)
+                return None
+        if _parent not in sys.path:
+            sys.path.insert(0, _parent)
+        import importlib as _ilu_pot
+        for _mod in [m for m in list(sys.modules) if m == "yt_dlp_plugins" or m.startswith("yt_dlp_plugins.")]:
+            del sys.modules[_mod]
+        _ilu_pot.invalidate_caches()
+        import yt_dlp.plugins as _yt_plugins
+        _yt_plugins.load_all_plugins()
+        _ver = subprocess.run([_bin, "--version"], capture_output=True, text=True, timeout=15)
+        _ver_txt = ((_ver.stdout or "") + (_ver.stderr or "")).strip().splitlines()
+        _diag_stage("bgutil: ready", f"bin_size={os.path.getsize(_bin)} plugin_parent={_parent} version={_ver_txt[0][:100] if _ver_txt else 'unknown'}")
+        _BGUTIL_POT_PATH = _bin
+        return _BGUTIL_POT_PATH
+    except Exception as e:
+        logger.warning(f"DIAG9+WEB4: _ensure_bgutil_pot failed: {e}")
+        _diag_stage("bgutil: ensure failed", f"{type(e).__name__}: {str(e)[:300]}")
         return None
 # ======================================================
 
@@ -5618,7 +5703,7 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                 def text(self):
                     return " || ".join(self.msgs[-3:])[:320] or "none"
 
-            def _probe_attempt(_label, _clients, _use_cookies, _runtime, _route="warp", _sort_override=None, _fetch_pot="never", _allow_hls=False):
+            def _probe_attempt(_label, _clients, _use_cookies, _runtime, _route="warp", _sort_override=None, _fetch_pot="never", _allow_hls=False, _pot_cli=None):
                 _warn_logger = _YtWarnLogger()
                 _opts = dict(ydl_opts)
                 if _route == "direct":
@@ -5629,7 +5714,7 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                     _opts.pop('cookiefile', None)
                 _eff_sort = _sort_override or _sort_res
                 _opts.update({
-                    'extractor_args': {'youtube': {'player_client': list(_clients), 'fetch_pot': [_fetch_pot]}},
+                    'extractor_args': {'youtube': {'player_client': list(_clients), 'fetch_pot': [_fetch_pot]}, **({'youtubepot-bgutilcli': {'cli_path': [_pot_cli]}} if _pot_cli else {})},
                     'logger': _warn_logger, 'no_warnings': False,
                     'ignore_no_formats_error': True,
                     'socket_timeout': 20, 'retries': 1, 'extractor_retries': 1, 'fragment_retries': 3,
@@ -5789,11 +5874,8 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                 if cookiefile:
                     _web_attempts.append(("web_qjs_cookies", ["web"], True, "quickjs", "warp"))
                 _web_attempts.append(("web_qjs", ["web"], False, "quickjs", "warp"))
-                if cookiefile:
-                    _web_attempts += [
-                        ("tv_qjs_cookies", ["tv"], True, "quickjs", "warp"),
-                        ("mweb_qjs_cookies", ["mweb"], True, "quickjs", "warp"),
-                    ]
+                # DIAG9+WEB4: tv/mweb repeats dropped here (slow SABR fails);
+                # POT round below tries them with a real PO token.
                 _result = _run_attempts(_web_attempts)
                 if _result:
                     return _result
@@ -5823,9 +5905,13 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
             if not _candidates and _qjs_path and cookiefile:
                 if _diag_dl:
                     _diag_stage("download: no candidate, pot round starting", f"need_res={_need_res} {_diag_memory_info()}")
+                _pot_cli = _ensure_bgutil_pot()
+                if _diag_dl:
+                    _diag_stage("download: pot maker ready" if _pot_cli else "download: pot maker missing, auto only", f"cli={'yes' if _pot_cli else 'no'}")
                 _result = _run_attempts([
-                    ("mweb_pot_cookies", ["mweb"], True, "quickjs", "warp", None, "auto"),
-                    ("web_pot_cookies", ["web"], True, "quickjs", "warp", None, "auto"),
+                    ("mweb_pot_cookies", ["mweb"], True, "quickjs", "warp", None, "auto", False, _pot_cli),
+                    ("web_pot_cookies", ["web"], True, "quickjs", "warp", None, "auto", False, _pot_cli),
+                    ("tv_pot_cookies", ["tv"], True, "quickjs", "warp", None, "auto", False, _pot_cli),
                 ])
                 if _result:
                     return _result
@@ -7535,7 +7621,7 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     _diag_started = time.time()
     _diag_done = None
     _diag_watch_task = None
-    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG9+WEB3)" if _diag_yt else "🔍 Checking link...")
+    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG9+WEB4)" if _diag_yt else "🔍 Checking link...")
     if _diag_yt:
         _diag_begin(url, user_id, chat_id)
         _diag_done = asyncio.Event()
@@ -7764,7 +7850,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V97-DIAG9+WEB3"
+BOT_VERSION = "V97-DIAG9+WEB4"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
@@ -9113,7 +9199,7 @@ async def on_telegram_error(update, context):
             _conflict_warned["ts"] = now
             logger.error(f"TELEGRAM CONFLICT: duplicate instance polling: {err}")
             try:
-                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG9+WEB3). Then restart this one.")
+                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG9+WEB4). Then restart this one.")
             except Exception: pass
             await _diag_report(context.bot, "telegram polling conflict / duplicate instance", chat_id=ADMIN_ID)
         return
@@ -9169,7 +9255,7 @@ def run_telegram_bot():
         asyncio.create_task(_flush_pending_meta_cards(app.bot))
         await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         asyncio.create_task(_diag_startup_report(app.bot))
-        print(f"Bot started! V97-DIAG9+WEB3 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
+        print(f"Bot started! V97-DIAG9+WEB4 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
         await asyncio.Event().wait()
     loop.run_until_complete(start_bot())
 
