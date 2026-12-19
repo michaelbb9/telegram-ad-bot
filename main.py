@@ -1,4 +1,17 @@
 # ============================================================
+# BOT V97-DIAG9-FIX8 - DIAG8 + metadata card AFTER the video (order only).
+# DIAG8 confirmed working: video + metadata downloaded, tested twice. Only annoyance:
+# metadata card arrived before the video because DIAG7 pre-sent it before the engine.
+# Fix: fresh YouTube video no longer pre-sends. The card is held in a pending outbox
+# (pending_meta_cards.json, synced like other state) before the engine starts, sent
+# immediately after the video message (before auto-delete warn / success message),
+# then cleared. Cache-hit and vault-fallback YouTube videos get the same order.
+# If the download fails, the error path sends the card. If the process restarts
+# mid-download, startup flush sends held cards created before this boot, so metadata
+# still appears unless there is none. Card format, checking, download chain, WARP,
+# cookies, quality order and all non-YouTube downloaders unchanged.
+# ============================================================
+# ============================================================
 # BOT V97-DIAG8-FIX7 - DIAG7 + Premium/HLS format exclusion + QuickJS memory guard.
 # DIAG7 evidence: metadata card pre-sent OK. visionos probe formats=181 max_res=1080,
 # download chose f616 (YouTube Premium enhanced-bitrate HLS, potentially DRM), video
@@ -178,7 +191,7 @@ logger = logging.getLogger(__name__)
 # ===== V97-DIAG1: Telegram diagnostics (YouTube checking only) =====
 import collections as _diag_collections
 import socket as _diag_socket
-_DIAG_VERSION = "V97-DIAG8"
+_DIAG_VERSION = "V97-DIAG9"
 _DIAG_BOOT_TIME = time.time()
 _DIAG_LOG = _diag_collections.deque(maxlen=250)
 _DIAG_LOCK = threading.Lock()
@@ -2925,6 +2938,72 @@ async def send_meta_after(bot, chat_id, url, meta, user_id=None):
     except Exception as e:
         logger.warning(f"send_meta_after: {e}")
         return False
+
+# DIAG9: pending metadata outbox. The card is held here while the video downloads
+# so it can be sent immediately AFTER the video, and still appears if the download
+# fails or the process restarts mid-download (startup flush, pre-boot entries only).
+_PENDING_META_CARDS_FILE = "pending_meta_cards.json"
+def _pending_meta_cards_load(allow_remote=False):
+    try:
+        if not allow_remote and not os.path.exists(_PENDING_META_CARDS_FILE):
+            return {}
+        _d = load_json_file(_PENDING_META_CARDS_FILE)
+        _cards = _d.get("cards") if isinstance(_d, dict) else None
+        return dict(_cards) if isinstance(_cards, dict) else {}
+    except Exception:
+        return {}
+def _pending_meta_cards_save(cards):
+    try:
+        # Keep the file non-empty (updated stamp) so the state sync loop pushes
+        # clears to Flask instead of pulling the old remote copy back.
+        save_json_file(_PENDING_META_CARDS_FILE, {"cards": dict(cards or {}), "updated": time.time()})
+    except Exception:
+        pass
+def _pending_meta_card_put(key, chat_id, user_id, url, meta):
+    try:
+        if not key or not meta:
+            return False
+        _meta_json = json.loads(json.dumps(meta, default=str))
+        _cards = _pending_meta_cards_load()
+        _cards[key] = {"chat_id": chat_id, "user_id": user_id, "url": url, "meta": _meta_json, "created": time.time()}
+        _pending_meta_cards_save(_cards)
+        return True
+    except Exception:
+        return False
+def _pending_meta_card_clear(key):
+    try:
+        if not key:
+            return
+        _cards = _pending_meta_cards_load()
+        if key in _cards:
+            _cards.pop(key, None)
+            _pending_meta_cards_save(_cards)
+    except Exception:
+        pass
+async def _flush_pending_meta_cards(bot):
+    try:
+        await asyncio.sleep(12)
+        _cards = await asyncio.to_thread(_pending_meta_cards_load, True)
+        if not _cards:
+            return
+        _changed = False
+        for _key, _entry in list(_cards.items()):
+            try:
+                _created = float((_entry or {}).get("created") or 0)
+                if _created >= _DIAG_BOOT_TIME - 2:
+                    continue  # held by this process; its download will send it
+                _ok = await send_meta_after(bot, _entry.get("chat_id"), _entry.get("url"), _entry.get("meta"), user_id=_entry.get("user_id"))
+                if _ok or (time.time() - _created) > 86400:
+                    _cards.pop(_key, None)
+                    _changed = True
+            except Exception:
+                pass
+        if _changed:
+            await asyncio.to_thread(_pending_meta_cards_save, _cards)
+    except asyncio.CancelledError:
+        return
+    except Exception:
+        pass
 
 def build_reqch_panel():
     chans = get_required_channels()
@@ -7338,7 +7417,7 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     _diag_started = time.time()
     _diag_done = None
     _diag_watch_task = None
-    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG8)" if _diag_yt else "🔍 Checking link...")
+    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG9)" if _diag_yt else "🔍 Checking link...")
     if _diag_yt:
         _diag_begin(url, user_id, chat_id)
         _diag_done = asyncio.Event()
@@ -7567,7 +7646,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V97-DIAG8"
+BOT_VERSION = "V97-DIAG9"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
@@ -7778,13 +7857,16 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
                         sent = await bot.send_audio(chat_id=chat_id, audio=file_id, caption=_cap, reply_markup=kb)
                     else: 
                         sent = await bot.send_photo(chat_id=chat_id, photo=file_id, caption=t["cached_instant_image"].format(ckey), reply_markup=kb)
-                    
+                    _cache_meta_sent = False
+                    if dl_type == 'video' and _diag_is_youtube(url):
+                        _cache_meta_sent = bool(await send_meta_after(bot, chat_id, url, meta, user_id=user_id))
                     warn = await bot.send_message(chat_id=chat_id, text=t["auto_delete_9m"], reply_markup=kb)
                     asyncio.create_task(schedule_deletion(bot, chat_id, [sent.message_id, warn.message_id], 540))
                     cache[ckey]["hits"] = cache[ckey].get("hits",0)+1
                     save_json_file(CACHE_FILE, cache)
                     deduct_credits(user_id, credit_cost, is_batch=False)
-                    await send_meta_after(bot, chat_id, url, meta, user_id=user_id)
+                    if not _cache_meta_sent:
+                        await send_meta_after(bot, chat_id, url, meta, user_id=user_id)
                     return True
             except Exception as e:
                 logger.error(f"Cache send fail {ckey} {best_cached_quality}: {e}")
@@ -7796,12 +7878,16 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
                     if vmid:
                         kb = get_main_keyboard(get_lang(user_id), user_id == ADMIN_ID)
                         fwd = await bot.forward_message(chat_id=chat_id, from_chat_id=VIDEO_VAULT_ID, message_id=vmid)
+                        _vault_meta_sent = False
+                        if dl_type == 'video' and _diag_is_youtube(url):
+                            _vault_meta_sent = bool(await send_meta_after(bot, chat_id, url, meta, user_id=user_id))
                         warn = await bot.send_message(chat_id=chat_id, text=t["auto_delete_9m"] + " (from vault)", reply_markup=kb)
                         asyncio.create_task(schedule_deletion(bot, chat_id, [fwd.message_id, warn.message_id], 540))
                         cache[ckey]["hits"] = cache[ckey].get("hits",0)+1
                         save_json_file(CACHE_FILE, cache)
                         deduct_credits(user_id, credit_cost, is_batch=False)
-                        await send_meta_after(bot, chat_id, url, meta, user_id=user_id)
+                        if not _vault_meta_sent:
+                            await send_meta_after(bot, chat_id, url, meta, user_id=user_id)
                         return True
                 except Exception as e2:
                     logger.error(f"Vault fallback fail: {e2}")
@@ -7814,7 +7900,8 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
     _progress_key = f"{user_id}_{int(time.time()*1000)}"
     _progress_task = asyncio.create_task(_poll_progress(bot, chat_id, status_msg, _progress_key, user_id))
     _diag_dl_active = bool(dl_type == 'video' and _diag_is_youtube(url))
-    _meta_presend = False
+    _meta_sent = False
+    _meta_pending_key = None
     _diag_dl_started = time.time()
     _diag_dl_done = None
     _diag_dl_watch_task = None
@@ -7840,15 +7927,17 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
         _diag_dl_watch_task = asyncio.create_task(_diag_watchdog(bot, chat_id, None, _diag_dl_started, _diag_dl_done, user_id=user_id, kind="download"))
         await _diag_send(bot, f"🧪 {_DIAG_VERSION} YouTube download started\nVideo: {_diag_video_id(url) or 'unknown'}\nURL: {url}\nQuality: {_pref or 'auto'}\nAutomatic stall reports will come here.")
         _diag_stage("download: awaiting engine thread", f"quality={_pref or 'auto'} timeout=420s")
-        # DIAG7: pre-send the metadata card before the engine starts. DIAG6 died
-        # inside the download, and send_meta_after only ran after success, so the
-        # user lost the card too. Pre-sending guarantees it; success paths skip
-        # the duplicate via _meta_presend.
-        if meta or _yt_meta_cache_get(url):
-            _meta_presend = bool(await send_meta_after(bot, chat_id, url, meta, user_id=user_id))
-            _diag_stage("download: metadata card pre-sent" if _meta_presend else "download: metadata card pre-send failed", f"title={str((meta or {}).get('title') or '')[:120]}")
+        # DIAG9: hold the metadata card in the pending outbox, do NOT send it yet.
+        # It goes out immediately after the video message. The outbox entry is
+        # cleared once sent; failure path sends it, startup flush sends it if the
+        # process restarts mid-download.
+        _meta_held = meta or _yt_meta_cache_get(url)
+        if _meta_held:
+            _meta_pending_key = f"{chat_id}_{user_id}_{_diag_video_id(url) or ckey}_{int(time.time()*1000)}"
+            _held_saved = _pending_meta_card_put(_meta_pending_key, chat_id, user_id, url, _meta_held)
+            _diag_stage("download: metadata card held until after video", f"saved={'yes' if _held_saved else 'no'} title={str((_meta_held or {}).get('title') or '')[:120]}")
         else:
-            _diag_stage("download: no metadata to pre-send", "meta and cache empty")
+            _diag_stage("download: no metadata to hold", "meta and cache empty")
     try:
         free_mb = shutil.disk_usage(".").free // (1024*1024)
         min_free = get_min_free_disk_mb()
@@ -7888,8 +7977,10 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
             await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
             deduct_credits(user_id, credit_cost, is_batch=False)
             await bot.send_message(chat_id=chat_id, text=t["download_success"], reply_markup=kb)
-            if not _meta_presend:
-                await send_meta_after(bot, chat_id, url, meta, user_id=user_id)
+            if not _meta_sent:
+                _meta_sent = bool(await send_meta_after(bot, chat_id, url, meta, user_id=user_id))
+                if _meta_sent:
+                    _pending_meta_card_clear(_meta_pending_key)
             await _diag_finish_download(f"carousel ok res={res} size={size}")
             return True
         # =============================================
@@ -7931,6 +8022,11 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
             os.remove(file_paths[0])
         else:
             sent_media = await send_video_file(bot, chat_id, chat_id, file_paths[0], f"✨ {qual_tag} Size {size} `{ckey}`", "Markdown", status_msg)
+            if _diag_dl_active and not _meta_sent:
+                _meta_sent = bool(await send_meta_after(bot, chat_id, url, meta, user_id=user_id))
+                if _meta_sent:
+                    _pending_meta_card_clear(_meta_pending_key)
+                _diag_stage("download: metadata card sent after video" if _meta_sent else "download: metadata card after video failed", f"title={str((meta or {}).get('title') or '')[:120]}")
             warn = await bot.send_message(chat_id=chat_id, text=t["auto_delete_9m"], reply_markup=kb)
             asyncio.create_task(schedule_deletion(bot, chat_id, [sent_media.message_id, warn.message_id], 540))
             try:
@@ -7949,8 +8045,10 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
         deduct_credits(user_id, credit_cost, is_batch=False)
         
         await bot.send_message(chat_id=chat_id, text=t["download_success"], reply_markup=kb)
-        if not _meta_presend:
-            await send_meta_after(bot, chat_id, url, meta, user_id=user_id)
+        if not _meta_sent:
+            _meta_sent = bool(await send_meta_after(bot, chat_id, url, meta, user_id=user_id))
+            if _meta_sent:
+                _pending_meta_card_clear(_meta_pending_key)
         await _diag_finish_download(f"ok res={res} size={size}")
         return True
     except Exception as e:
@@ -7997,8 +8095,10 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
         except: pass
         try: await bot.send_message(chat_id=chat_id, text="\U0001F447 Send another link \U0001F517", reply_markup=kb)
         except: pass
-        if _diag_dl_active and not _meta_presend:
-            await send_meta_after(bot, chat_id, url, meta, user_id=user_id)
+        if _diag_dl_active and not _meta_sent:
+            _meta_sent = bool(await send_meta_after(bot, chat_id, url, meta, user_id=user_id))
+            if _meta_sent:
+                _pending_meta_card_clear(_meta_pending_key)
         return False
 
 
@@ -8895,7 +8995,7 @@ async def on_telegram_error(update, context):
             _conflict_warned["ts"] = now
             logger.error(f"TELEGRAM CONFLICT: duplicate instance polling: {err}")
             try:
-                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG8). Then restart this one.")
+                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG9). Then restart this one.")
             except Exception: pass
             await _diag_report(context.bot, "telegram polling conflict / duplicate instance", chat_id=ADMIN_ID)
         return
@@ -8948,9 +9048,10 @@ def run_telegram_bot():
         asyncio.create_task(auto_backup_loop(app.bot))
         asyncio.create_task(queue_processor(app.bot))
         asyncio.create_task(state_sync_loop())
+        asyncio.create_task(_flush_pending_meta_cards(app.bot))
         await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         asyncio.create_task(_diag_startup_report(app.bot))
-        print(f"Bot started! V97-DIAG8 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
+        print(f"Bot started! V97-DIAG9 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
         await asyncio.Event().wait()
     loop.run_until_complete(start_bot())
 
