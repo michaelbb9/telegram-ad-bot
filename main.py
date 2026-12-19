@@ -1,4 +1,35 @@
 # ============================================================
+# BOT V97-DIAG11-FIX10 - DIAG10 + YouTube cache actually hits on repeat links.
+# Why cache looked broken: directional cache ignores cached 720p when 1080p is
+# requested, so every repeat 1080p request re-hunted and landed on 720p again.
+# Checking also re-ran extract_info (~22s) even for an already-cached video.
+# Fix (YouTube video only): when a 1080 hunt ends at a lower candidate, remember
+# yt_max_res in the cache entry; repeat higher-quality requests within 7 days
+# serve the best-known cached file instantly instead of re-hunting. Store the
+# metadata card data in the cache entry and reuse it in checking for 24h, so a
+# repeat link goes straight to the format menu. First repeat after this update
+# may hunt once more (fast path) to learn yt_max_res, then it is instant.
+# Other platforms, directional upgrade for unknown videos, metadata card/order,
+# download chain, WARP and cookies unchanged.
+# ============================================================
+# ============================================================
+# BOT V97-DIAG10-FIX9 - DIAG9 + YouTube probe-chain speed cut (1080 hunt only).
+# DIAG9 evidence g0pe5bpreFM: metadata order fixed (held +0.8s, sent after video
+# +180.6s). But download took 181.8s: visionos probe 15s gave a 720p candidate,
+# need was 1080, then android_vr (360), meta_clients (formats=4), and four
+# QuickJS probes (all formats=4, max_res=0) burned ~157s before the visionos
+# 720p fallback downloaded in ~5s. Checking had already shown the meta combo
+# returns formats=4 for this video.
+# Fix: if an untried candidate is already >=720 and need>720, fast path: skip
+# android_vr/meta_clients, try ONE web_embedded QuickJS probe (cookies if
+# available, socket_timeout=10), then download the best candidate. If that
+# fallback download fails, the full chain continues (fast-tried probe not
+# repeated). General guard: after 90s of probing with an untried >=480
+# candidate, stop probing and download it. No candidate / low candidate =
+# full chain unchanged. Checking, metadata card/order, WARP, cookies, quality
+# labels and all non-YouTube downloaders unchanged.
+# ============================================================
+# ============================================================
 # BOT V97-DIAG9-FIX8 - DIAG8 + metadata card AFTER the video (order only).
 # DIAG8 confirmed working: video + metadata downloaded, tested twice. Only annoyance:
 # metadata card arrived before the video because DIAG7 pre-sent it before the engine.
@@ -191,7 +222,7 @@ logger = logging.getLogger(__name__)
 # ===== V97-DIAG1: Telegram diagnostics (YouTube checking only) =====
 import collections as _diag_collections
 import socket as _diag_socket
-_DIAG_VERSION = "V97-DIAG9"
+_DIAG_VERSION = "V97-DIAG11"
 _DIAG_BOOT_TIME = time.time()
 _DIAG_LOG = _diag_collections.deque(maxlen=250)
 _DIAG_LOCK = threading.Lock()
@@ -891,6 +922,28 @@ PENDING_QUALITY_SELECT = {}
 # except) and every pending link/quality button "forgets" after a restart.
 PENDING_META = {}
 _YT_META_CACHE = {}
+_YT_MAX_RES_FOUND = {}
+def _yt_cached_meta(url):
+    """DIAG11: metadata stored in download_cache.json for a cached YouTube
+    video, reused in checking for 24h so repeat links skip extract_info."""
+    try:
+        _vid = _diag_video_id(url)
+        if not _vid:
+            return None
+        _cache = load_json_file(CACHE_FILE)
+        _entry = _cache.get(f"youtube_{_vid}") if isinstance(_cache, dict) else None
+        if not isinstance(_entry, dict) or _entry.get("type") != "video":
+            return None
+        if not (_entry.get("qualities") or {}):
+            return None
+        _meta = _entry.get("meta")
+        if not isinstance(_meta, dict) or not _meta.get("title"):
+            return None
+        if time.time() - float(_entry.get("meta_at") or 0) > 86400:
+            return None
+        return dict(_meta)
+    except Exception:
+        return None
 def _yt_meta_cache_put(url_or_id, meta):
     try:
         if not meta:
@@ -5445,6 +5498,8 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
             _sort_res = _pref_num if _pref_num else 1080
             _candidates = []
             _download_tried = set()
+            _yt_chain_started = time.time()
+            _fast_tried_labels = set()
             _yt_chain_err = None
             _yt_chain_blocked = False
             _yt_chain_too_big = False
@@ -5541,6 +5596,15 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                         # fallback must not poison later auto downloads.
                         if (_actual or _max_res) >= _need_res:
                             save_to_file_cache(url, "video", _path)
+                        elif _max_res < _need_res:
+                            # DIAG11: remember the best this hunt found, so repeat
+                            # higher-quality requests serve cache instead of re-hunting.
+                            try:
+                                _vid_max = _diag_video_id(url)
+                                if _vid_max:
+                                    _YT_MAX_RES_FOUND[_vid_max] = max([_c[1] for _c in _candidates] + [_max_res])
+                            except Exception:
+                                pass
                         return [_path], _qual, f"{os.path.getsize(_path)/(1024*1024):.1f}MB"
                     if _diag_dl:
                         _diag_stage(f"download: {_label} produced no file", f"path={_path}")
@@ -5556,7 +5620,7 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                         _diag_stage(f"download: {_cand[0]} download failed", f"{type(_e_dl).__name__}: {str(_e_dl)[:350]}")
                     return None
 
-            def _probe_attempt(_label, _clients, _use_cookies, _runtime, _route="warp", _sort_override=None):
+            def _probe_attempt(_label, _clients, _use_cookies, _runtime, _route="warp", _sort_override=None, _timeout=20):
                 _opts = dict(ydl_opts)
                 if _route == "direct":
                     _opts.pop('proxy', None)
@@ -5568,7 +5632,7 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                 _opts.update({
                     'extractor_args': {'youtube': {'player_client': list(_clients), 'fetch_pot': ['never']}},
                     'ignore_no_formats_error': True,
-                    'socket_timeout': 20, 'retries': 1, 'extractor_retries': 1, 'fragment_retries': 3,
+                    'socket_timeout': _timeout, 'retries': 1, 'extractor_retries': 1, 'fragment_retries': 3,
                     'format': _SAFE_FMT, 'format_sort': [f'res:{_eff_sort}'],
                     'postprocessor_hooks': [_pp_hook],
                     'outtmpl': os.path.join(output_dir, f'%(id)s_{_label}.%(ext)s'),
@@ -5628,6 +5692,11 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
 
             def _run_attempts(_attempts):
                 for _attempt in _attempts:
+                    _best_untried_now = next((_c for _c in _candidates if _c[0] not in _download_tried), None)
+                    if _best_untried_now and _best_untried_now[1] >= 480 and (time.time() - _yt_chain_started) > 90:
+                        if _diag_dl:
+                            _diag_stage("download: probe budget reached, using candidate", f"best={_best_untried_now[0]}:{_best_untried_now[1]} need_res={_need_res} chain_elapsed={time.time() - _yt_chain_started:.1f}s skipped={_attempt[0]}")
+                        break
                     _cand = _probe_attempt(*_attempt)
                     if not _cand:
                         continue
@@ -5678,6 +5747,27 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                 _result = _run_attempts([("visionos_720", ["visionos"], False, "none", "warp", 720)])
                 if _result:
                     return _result
+            # DIAG10 fast path: a good (>=720) untried candidate already exists and
+            # only the 1080 hunt remains. DIAG9 burned ~157s on five dead probes
+            # (formats=4) before downloading that candidate in ~5s. Try one
+            # web_embedded QuickJS probe, then take the candidate. Full chain
+            # still runs if the candidate download itself fails.
+            _fast_best = next((_c for _c in _candidates if _c[0] not in _download_tried), None)
+            if _fast_best and _fast_best[1] >= 720 and _need_res > 720:
+                if _diag_dl:
+                    _diag_stage("download: fast path, good candidate held", f"best={_fast_best[0]}:{_fast_best[1]} need_res={_need_res} chain_elapsed={time.time() - _yt_chain_started:.1f}s trying one web_embedded qjs probe then candidate")
+                _qjs_path = _ensure_qjs()
+                if _qjs_path:
+                    _fast_label = "web_embedded_qjs_cookies" if cookiefile else "web_embedded_qjs"
+                    _fast_tried_labels.add(_fast_label)
+                    _result = _run_attempts([(_fast_label, ["web_embedded"], bool(cookiefile), "quickjs", "warp", None, 10)])
+                    if _result:
+                        return _result
+                _result = _try_candidates()
+                if _result:
+                    return _result
+                if _diag_dl:
+                    _diag_stage("download: fast path candidate failed, full chain continues", f"best={_fast_best[0]}:{_fast_best[1]} need_res={_need_res}")
             _memory_trim("after visionos")
             # DIAG8: no-JS clients before QuickJS, collect candidates first.
             _result = _run_attempts([
@@ -5708,6 +5798,7 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                         ("web_embedded_qjs_cookies", ["web_embedded"], True, "quickjs", "warp"),
                         ("tv_samsung_qjs_cookies", ["tv_samsung"], True, "quickjs", "warp"),
                     ]
+            _attempts = [_a for _a in _attempts if _a[0] not in _fast_tried_labels]
             _result = _run_attempts(_attempts)
             if _result:
                 return _result
@@ -7417,7 +7508,7 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     _diag_started = time.time()
     _diag_done = None
     _diag_watch_task = None
-    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG9)" if _diag_yt else "🔍 Checking link...")
+    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG11)" if _diag_yt else "🔍 Checking link...")
     if _diag_yt:
         _diag_begin(url, user_id, chat_id)
         _diag_done = asyncio.Event()
@@ -7425,16 +7516,25 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await _diag_send(context.bot, f"🧪 {_DIAG_VERSION} YouTube checking started\nVideo: {_diag_video_id(url) or 'unknown'}\nURL: {url}\nStage: metadata\nAutomatic stall reports will come here. Send /ytdiag when the bot is responsive for current stage + recent logs.")
     # PART 3: fetch metadata BEFORE the quality/format menu
     meta = None
-    try:
-        if _diag_yt:
-            _diag_stage("checking: awaiting get_social_metadata thread")
-        meta = await asyncio.to_thread(get_social_metadata, url)
-        if _diag_yt:
-            _diag_stage("checking: get_social_metadata returned", f"meta={'yes' if meta else 'none'} elapsed={time.time() - _diag_started:.1f}s")
-    except Exception as _diag_e:
-        if _diag_yt:
-            _diag_stage("checking: get_social_metadata raised", f"{type(_diag_e).__name__}: {str(_diag_e)[:350]}")
-        meta = None
+    if _diag_yt:
+        try:
+            meta = await asyncio.to_thread(_yt_cached_meta, url)
+        except Exception:
+            meta = None
+        if meta:
+            _diag_stage("checking: cached metadata reused, extract skipped", f"title={str(meta.get('title') or '')[:120]}")
+            _yt_meta_cache_put(url, meta)
+    if not meta:
+        try:
+            if _diag_yt:
+                _diag_stage("checking: awaiting get_social_metadata thread")
+            meta = await asyncio.to_thread(get_social_metadata, url)
+            if _diag_yt:
+                _diag_stage("checking: get_social_metadata returned", f"meta={'yes' if meta else 'none'} elapsed={time.time() - _diag_started:.1f}s")
+        except Exception as _diag_e:
+            if _diag_yt:
+                _diag_stage("checking: get_social_metadata raised", f"{type(_diag_e).__name__}: {str(_diag_e)[:350]}")
+            meta = None
     if meta:
         title = meta.get("title", "N/A")
         _d = int(meta.get("duration_sec") or 0)
@@ -7646,7 +7746,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V97-DIAG9"
+BOT_VERSION = "V97-DIAG11"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
@@ -7825,6 +7925,18 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
             if _pref_q in qualities_order:
                 qualities_order.remove(_pref_q)
                 qualities_order.insert(0, _pref_q)
+            # DIAG11: a previous hunt already proved this video tops out below the
+            # wanted quality (yt_max_res). Serve the best-known cached file now
+            # instead of repeating the whole hunt to land on the same quality.
+            if _diag_is_youtube(url):
+                try:
+                    _yt_max = int(cache[ckey].get("yt_max_res") or 0)
+                    _yt_max_at = float(cache[ckey].get("yt_max_res_at") or 0)
+                except Exception:
+                    _yt_max, _yt_max_at = 0, 0
+                if _yt_max and _yt_max < _want_h and (time.time() - _yt_max_at) < 7 * 86400:
+                    qualities_order = [q for q in ["1080p", "720p", "480p", "360p", "240p", "worst"] if _quality_height(q) >= _yt_max]
+                    logger.info(f"[DIAG] cache: serving best-known {_yt_max}p for {ckey}, wanted {_pref_q}, hunt already done")
         elif dl_type == 'video': qualities_order = ["1080p", "720p", "480p", "360p", "240p", "worst"]
         elif dl_type == 'audio': qualities_order = ["audio"]
         else: qualities_order = ["original"]
@@ -7862,6 +7974,12 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
                         _cache_meta_sent = bool(await send_meta_after(bot, chat_id, url, meta, user_id=user_id))
                     warn = await bot.send_message(chat_id=chat_id, text=t["auto_delete_9m"], reply_markup=kb)
                     asyncio.create_task(schedule_deletion(bot, chat_id, [sent.message_id, warn.message_id], 540))
+                    if dl_type == 'video' and meta and _diag_is_youtube(url):
+                        try:
+                            cache[ckey]["meta"] = json.loads(json.dumps(meta, default=str))
+                            cache[ckey]["meta_at"] = time.time()
+                        except Exception:
+                            pass
                     cache[ckey]["hits"] = cache[ckey].get("hits",0)+1
                     save_json_file(CACHE_FILE, cache)
                     deduct_credits(user_id, credit_cost, is_batch=False)
@@ -8037,6 +8155,19 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
                 cache[ckey]["qualities"][res] = {"file_id": sent_media.video.file_id, "size": size}
             os.remove(file_paths[0])
             
+        if _diag_dl_active:
+            try:
+                _vid_done = _diag_video_id(url)
+                _found_max = _YT_MAX_RES_FOUND.pop(_vid_done, None) if _vid_done else None
+                if _found_max and _quality_height(res) < _quality_height(_pref):
+                    cache[ckey]["yt_max_res"] = int(_found_max)
+                    cache[ckey]["yt_max_res_at"] = time.time()
+                    _diag_stage("download: best-known quality remembered for cache", f"yt_max_res={_found_max} wanted={_pref or 'auto'} got={res}")
+                if meta:
+                    cache[ckey]["meta"] = json.loads(json.dumps(meta, default=str))
+                    cache[ckey]["meta_at"] = time.time()
+            except Exception:
+                pass
         cache[ckey]["hits"] = cache[ckey].get("hits", 0) + 1
         save_json_file(CACHE_FILE, cache)
         _progress_task.cancel()
@@ -8995,7 +9126,7 @@ async def on_telegram_error(update, context):
             _conflict_warned["ts"] = now
             logger.error(f"TELEGRAM CONFLICT: duplicate instance polling: {err}")
             try:
-                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG9). Then restart this one.")
+                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG11). Then restart this one.")
             except Exception: pass
             await _diag_report(context.bot, "telegram polling conflict / duplicate instance", chat_id=ADMIN_ID)
         return
@@ -9051,7 +9182,7 @@ def run_telegram_bot():
         asyncio.create_task(_flush_pending_meta_cards(app.bot))
         await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         asyncio.create_task(_diag_startup_report(app.bot))
-        print(f"Bot started! V97-DIAG9 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
+        print(f"Bot started! V97-DIAG11 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
         await asyncio.Event().wait()
     loop.run_until_complete(start_bot())
 
