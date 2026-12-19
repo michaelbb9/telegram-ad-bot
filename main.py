@@ -1,5 +1,5 @@
 # ============================================================
-# BOT V97-DIAG9+WEB22 - DIAG9+WEB + last-round HLS/POT ways + warnings.
+# BOT V97-DIAG9+WEB32 - DIAG9+WEB + last-round HLS/POT ways + warnings.
 # Evidence: Gmail video qUHfgH6y8G0 (49s, not a Short) fails every probe
 # formats=0 or storyboard-only 4, including plain web/tv/mweb round, while
 # Katana Short downloaded 1080p in 10.9s on the same service. Bot hid
@@ -13,7 +13,18 @@
 # Metadata, other platforms, cache, quality choice unchanged.
 # ============================================================
 # ============================================================
-# BOT V97-DIAG9+WEB2 - exact DIAG9 working base + one small YouTube fix.
+# BOT V97-DIAG9+WEB3 - DIAG9+WEB2 + qjs puzzle room 64MB -> 160MB.
+# Evidence WEB2 warn lines, Gmail video qUHfgH6y8G0: no-cookies ways say
+# "Sign in to confirm you're not a bot"; web_embedded cookies says owner
+# disabled playback on other websites; tv_samsung_qjs_cookies says
+# "n challenge solving failed: Some formats may be missing"; mweb says
+# SABR missing URL. qjs wrapper capped JS heap at 64MB; solving a raw
+# player can peak around 140MB, so the cap itself fails the puzzle.
+# Fix: qjs --memory-limit 65536 -> 163840 (160MB). Nothing else changes.
+# Working DIAG9 ways, metadata, other platforms, cache unchanged.
+# ============================================================
+# ============================================================
+# BOT V97-DIAG9+WEB3 - exact DIAG9 working base + one small YouTube fix.
 # Evidence: Katana 9BBwSCiBX98 fails on DIAG12 and on DIAG9 the same way.
 # Checking/metadata ok (formats=4, storyboard only), visionos formats=0,
 # android_vr formats=0, meta_clients formats=4, web_embedded/tv_samsung
@@ -218,7 +229,7 @@ logger = logging.getLogger(__name__)
 # ===== V97-DIAG1: Telegram diagnostics (YouTube checking only) =====
 import collections as _diag_collections
 import socket as _diag_socket
-_DIAG_VERSION = "V97-DIAG9+WEB2"
+_DIAG_VERSION = "V97-DIAG9+WEB3"
 _DIAG_BOOT_TIME = time.time()
 _DIAG_LOG = _diag_collections.deque(maxlen=250)
 _DIAG_LOCK = threading.Lock()
@@ -633,7 +644,7 @@ def _ensure_qjs():
     """DIAG8: return path to qjs wrapper, downloading QuickJS-NG if missing.
     DIAG7 qjs grew to 78MB RSS during EJS solving beside python 240MB and
     wireproxy 71MB and the 512MB instance restarted. The real binary is kept as
-    qjs-real; qjs is a shell wrapper execing it with --memory-limit 65536 (KB),
+    qjs-real; qjs is a shell wrapper execing it with --memory-limit 163840 (KB),
     capping the JS heap. Returns None on failure; caller uses no-JS clients."""
     global _QJS_PATH
     try:
@@ -645,11 +656,11 @@ def _ensure_qjs():
             global _QJS_PATH
             with open(_qjs, "w") as _fh:
                 _fh.write("#!/bin/sh\n")
-                _fh.write(f'exec "{_qjs_real}" --memory-limit 65536 "$@"\n')
+                _fh.write(f'exec "{_qjs_real}" --memory-limit 163840 "$@"\n')
             os.chmod(_qjs, 0o755)
             os.chmod(_qjs_real, 0o755)
             _QJS_PATH = _qjs
-            _diag_stage(_stage_txt, f"real_size={os.path.getsize(_qjs_real)} memory_limit=64MB ejs={'yes' if _yt_ejs_available() else 'missing'}")
+            _diag_stage(_stage_txt, f"real_size={os.path.getsize(_qjs_real)} memory_limit=160MB ejs={'yes' if _yt_ejs_available() else 'missing'}")
             return _QJS_PATH
         if _QJS_PATH and os.path.isfile(_QJS_PATH) and os.path.isfile(_qjs_real):
             return _QJS_PATH
@@ -7524,7 +7535,7 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     _diag_started = time.time()
     _diag_done = None
     _diag_watch_task = None
-    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG9+WEB2)" if _diag_yt else "🔍 Checking link...")
+    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG9+WEB3)" if _diag_yt else "🔍 Checking link...")
     if _diag_yt:
         _diag_begin(url, user_id, chat_id)
         _diag_done = asyncio.Event()
@@ -7753,7 +7764,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V97-DIAG9+WEB2"
+BOT_VERSION = "V97-DIAG9+WEB3"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
@@ -9102,7 +9113,7 @@ async def on_telegram_error(update, context):
             _conflict_warned["ts"] = now
             logger.error(f"TELEGRAM CONFLICT: duplicate instance polling: {err}")
             try:
-                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG9+WEB2). Then restart this one.")
+                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG9+WEB3). Then restart this one.")
             except Exception: pass
             await _diag_report(context.bot, "telegram polling conflict / duplicate instance", chat_id=ADMIN_ID)
         return
@@ -9158,7 +9169,7 @@ def run_telegram_bot():
         asyncio.create_task(_flush_pending_meta_cards(app.bot))
         await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         asyncio.create_task(_diag_startup_report(app.bot))
-        print(f"Bot started! V97-DIAG9+WEB2 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
+        print(f"Bot started! V97-DIAG9+WEB3 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
         await asyncio.Event().wait()
     loop.run_until_complete(start_bot())
 
