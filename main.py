@@ -1,4 +1,15 @@
 # ============================================================
+# BOT V97-DIAG6-FIX5 - DIAG5 + metadata card carry-through fix only.
+# DIAG5 evidence: visionos probe formats=186 max_res=2160, 1080p 5.4MB downloaded,
+# engine returned 20.4s, memory.events max=0. Download fixed. Metadata card missing because
+# checking stored meta under single_<user>_<ts>, format button used yt_<video_id>, fmt handler
+# popped PENDING_META[yt_<video_id>] = None, and qsel passed meta=None. send_meta_after then
+# had to refetch metadata after download instead of using the checking result.
+# Fix: cache YouTube meta by video id in get_social_metadata, alias PENDING_META/CREDIT_COST
+# under yt_<video_id> at checking, fmt/qsel retrieve cached/pending meta and pass it through,
+# send_meta_after checks cache before refetching. Download/checking/quality/WARP unchanged.
+# ============================================================
+# ============================================================
 # BOT V97-DIAG5-FIX4 - DIAG4 + no-Deno YouTube video download first.
 # DIAG4 evidence: checking meta ok 29.1s formats=4. Download 1080 tier still running at 90s,
 # Deno pid=8624 259MB, Python 238MB, anon=499MB/512MB, file=1MB, memory.events max=22082, oom=0.
@@ -134,7 +145,7 @@ logger = logging.getLogger(__name__)
 # ===== V97-DIAG1: Telegram diagnostics (YouTube checking only) =====
 import collections as _diag_collections
 import socket as _diag_socket
-_DIAG_VERSION = "V97-DIAG5"
+_DIAG_VERSION = "V97-DIAG6"
 _DIAG_BOOT_TIME = time.time()
 _DIAG_LOG = _diag_collections.deque(maxlen=250)
 _DIAG_LOCK = threading.Lock()
@@ -744,6 +755,26 @@ PENDING_QUALITY_SELECT = {}
 # startup restore of pending_single.json dies with NameError (swallowed by its
 # except) and every pending link/quality button "forgets" after a restart.
 PENDING_META = {}
+_YT_META_CACHE = {}
+def _yt_meta_cache_put(url_or_id, meta):
+    try:
+        if not meta:
+            return
+        _vid = _diag_video_id(url_or_id) or (str(url_or_id or "") if len(str(url_or_id or "")) == 11 else "")
+        if _vid:
+            _YT_META_CACHE[_vid] = dict(meta)
+            if len(_YT_META_CACHE) > 200:
+                for _old_vid in list(_YT_META_CACHE.keys())[:-200]:
+                    _YT_META_CACHE.pop(_old_vid, None)
+    except Exception:
+        pass
+def _yt_meta_cache_get(url_or_id):
+    try:
+        _vid = _diag_video_id(url_or_id) or (str(url_or_id or "") if len(str(url_or_id or "")) == 11 else "")
+        _meta = _YT_META_CACHE.get(_vid) if _vid else None
+        return dict(_meta) if isinstance(_meta, dict) else _meta
+    except Exception:
+        return None
 pending_single_links = {}
 PENDING_FILE = "pending_single.json"
 def _load_pending_file():
@@ -2588,7 +2619,7 @@ def get_social_metadata(link):
                 size = max(cand) if cand else 0
             except Exception:
                 size = 0
-        return {
+        _meta_out = {
             "title": info.get("title", "N/A") or "N/A",
             "poster": info.get("uploader") or info.get("uploader_id") or info.get("channel") or "N/A",
             "views": info.get("view_count", "N/A"),
@@ -2600,6 +2631,9 @@ def get_social_metadata(link):
             "est_size_mb": float(size) / (1024 * 1024) if size else 0.0,
             "filesize_approx": int(size or 0),
         }
+        if _is_yt76:
+            _yt_meta_cache_put(link, _meta_out)
+        return _meta_out
     except Exception as e:
         logger.warning(f"get_social_metadata: {e}")
         try:
@@ -2731,11 +2765,22 @@ async def send_join_prompt(bot, chat_id, user_id, missing):
 async def send_meta_after(bot, chat_id, url, meta, user_id=None):
     try:
         m = meta
+        _meta_source = "passed" if m else "none"
+        if m is None:
+            m = _yt_meta_cache_get(url)
+            if m:
+                _meta_source = "cache"
         if m is None:
             try:
+                _diag_stage("metadata card: refetching", "no passed/cached meta")
                 m = await asyncio.to_thread(get_social_metadata, url)
+                _meta_source = "refetch" if m else "refetch-none"
             except Exception:
                 m = None
+        try:
+            _diag_stage("metadata card: ready" if m else "metadata card: missing", f"source={_meta_source} title={str((m or {}).get('title') or '')[:120]}")
+        except Exception:
+            pass
         if not m:
             return
         card = format_social_metadata(m)
@@ -6930,7 +6975,7 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     _diag_started = time.time()
     _diag_done = None
     _diag_watch_task = None
-    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG5)" if _diag_yt else "🔍 Checking link...")
+    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG6)" if _diag_yt else "🔍 Checking link...")
     if _diag_yt:
         _diag_begin(url, user_id, chat_id)
         _diag_done = asyncio.Event()
@@ -6990,6 +7035,15 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     pending_single_links[payload_key] = url
     PENDING_META[payload_key] = meta
     PENDING_CREDIT_COST[payload_key] = _credit_cost
+    try:
+        _yid_alias = youtube_id_from_url(url) or ""
+        if _yid_alias:
+            # DIAG6-FIX5: format button is fmt_vid_yt_<id>, so alias meta/cost under that key.
+            PENDING_META[f"yt_{_yid_alias}"] = meta
+            PENDING_CREDIT_COST[f"yt_{_yid_alias}"] = _credit_cost
+            _yt_meta_cache_put(url, meta)
+    except Exception:
+        pass
     _save_pending_file()  # PART 4: carried to fmt_ callback -> cached_download_and_send
     # SELF-CONTAINED fmt: for YouTube, button carries video ID itself (survives restart). For others, URL is in message text as fallback.
     _fmt_suffix = payload_key
@@ -7150,7 +7204,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V97-DIAG5"
+BOT_VERSION = "V97-DIAG6"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
@@ -8089,18 +8143,28 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 _q2, _ytid = data.split("_yt_", 1)
                 _qual = _q2.split("_", 1)[1]
                 _url2 = f"https://www.youtube.com/watch?v={_ytid}"
+                _sel_q = PENDING_QUALITY_SELECT.pop(f"yt_{_ytid}", None)
+                if not _sel_q:
+                    _load_pending_file()
+                    _sel_q = PENDING_QUALITY_SELECT.pop(f"yt_{_ytid}", None)
+                _meta_q = ((_sel_q or {}).get("meta") if isinstance(_sel_q, dict) else None) or _yt_meta_cache_get(_ytid) or PENDING_META.get(f"yt_{_ytid}")
+                _cc_q = ((_sel_q or {}).get("credit_cost", 1) if isinstance(_sel_q, dict) else 1)
+                try:
+                    _diag_stage("download: qsel meta resolved", f"meta={'yes' if _meta_q else 'none'} title={str((_meta_q or {}).get('title') or '')[:120]}")
+                except Exception:
+                    pass
                 await query.answer(f"Selected {_qual}p" if _qual != "auto" else "Selected Auto")
                 try: await query.message.delete()
                 except Exception: pass
                 PREF_QUALITY[user_id] = _qual
                 _can = await acquire_slot()
                 if _can:
-                    try: await cached_download_and_send(context.bot, chat_id, user_id, _url2, 'video', t, 1, preferred_quality=_qual, meta=None)
+                    try: await cached_download_and_send(context.bot, chat_id, user_id, _url2, 'video', t, _cc_q, preferred_quality=_qual, meta=_meta_q)
                     finally:
                         await release_slot(); PREF_QUALITY.pop(user_id, None)
                 else:
                     _pos2 = download_queue.qsize()+1
-                    await download_queue.put({'func': cached_download_and_send, 'args': (context.bot, chat_id, user_id, _url2, 'video', t), 'kwargs': {'credit_cost': 1, 'preferred_quality': _qual, 'meta': None}})
+                    await download_queue.put({'func': cached_download_and_send, 'args': (context.bot, chat_id, user_id, _url2, 'video', t), 'kwargs': {'credit_cost': _cc_q, 'preferred_quality': _qual, 'meta': _meta_q}})
                     _free2 = shutil.disk_usage(".").free // (1024*1024)
                     await context.bot.send_message(chat_id=chat_id, text=t["server_busy"].format(active_downloads, MAX_CONCURRENT_SHORT, _free2, _pos2), parse_mode="Markdown", reply_markup=get_main_keyboard(lang, user_id == ADMIN_ID))
                 return
@@ -8154,7 +8218,9 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 return
         _save_pending_file()
         _credit_cost = PENDING_CREDIT_COST.pop(payload_key, 1)
-        _meta0 = PENDING_META.pop(payload_key, None)
+        _meta0 = PENDING_META.pop(payload_key, None) or _yt_meta_cache_get(url)
+        if _meta0:
+            _yt_meta_cache_put(url, _meta0)
         await query.answer(t["checking_vault"])
         await query.message.delete()
         dl_type = 'video'
@@ -8452,7 +8518,7 @@ async def on_telegram_error(update, context):
             _conflict_warned["ts"] = now
             logger.error(f"TELEGRAM CONFLICT: duplicate instance polling: {err}")
             try:
-                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG5). Then restart this one.")
+                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG6). Then restart this one.")
             except Exception: pass
             await _diag_report(context.bot, "telegram polling conflict / duplicate instance", chat_id=ADMIN_ID)
         return
@@ -8507,7 +8573,7 @@ def run_telegram_bot():
         asyncio.create_task(state_sync_loop())
         await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         asyncio.create_task(_diag_startup_report(app.bot))
-        print(f"Bot started! V97-DIAG5 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
+        print(f"Bot started! V97-DIAG6 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
         await asyncio.Event().wait()
     loop.run_until_complete(start_bot())
 
