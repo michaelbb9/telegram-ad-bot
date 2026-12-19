@@ -1,4 +1,16 @@
 # ============================================================
+# BOT V97-DIAG5-FIX4 - DIAG4 + no-Deno YouTube video download first.
+# DIAG4 evidence: checking meta ok 29.1s formats=4. Download 1080 tier still running at 90s,
+# Deno pid=8624 259MB, Python 238MB, anon=499MB/512MB, file=1MB, memory.events max=22082, oom=0.
+# Root cause: full-client Deno JS challenge + Python exceeds the 512MB cgroup and thrashes
+# before the first progress hook. Fix: try visionos first with js_runtimes={} (no Deno),
+# fetch_pot=never, WARP proxy, no cookies. Probe formats first and download only if max
+# short-side resolution meets the selected quality (auto requires at least 720), so a
+# 360p-only answer cannot silently replace a 1080p selection. If visionos fails or is too
+# low, gc/malloc_trim then fall through to the existing DIAG4 Deno tiers/fallbacks unchanged.
+# Checking/metadata, other downloaders, WARP, cookies, and quality order are unchanged.
+# ============================================================
+# ============================================================
 # BOT V97-DIAG4-FIX3 - DIAG3 + YouTube video download stall fix/diagnostics only.
 # DIAG3 evidence: checking finished meta ok in 31.5s, formats=4, WARP warp=on.
 # Then download stuck at Fetching your video with no progress edit, so no progress hook had fired.
@@ -122,7 +134,7 @@ logger = logging.getLogger(__name__)
 # ===== V97-DIAG1: Telegram diagnostics (YouTube checking only) =====
 import collections as _diag_collections
 import socket as _diag_socket
-_DIAG_VERSION = "V97-DIAG4"
+_DIAG_VERSION = "V97-DIAG5"
 _DIAG_BOOT_TIME = time.time()
 _DIAG_LOG = _diag_collections.deque(maxlen=250)
 _DIAG_LOCK = threading.Lock()
@@ -5165,6 +5177,100 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
             ydl_opts.update({'socket_timeout': 20, 'retries': 1, 'extractor_retries': 1, 'fragment_retries': 3})
             if _diag_dl:
                 _diag_stage("download: video opts ready", f"proxy={'yes' if ydl_opts.get('proxy') else 'no'} cookies={'yes' if ydl_opts.get('cookiefile') else 'no'} socket_timeout=20 retries=1 extractor_retries=1 fragment_retries=3")
+        if _is_yt76:
+            # DIAG5-FIX4: visionos first, no Deno. DIAG4 proved Deno+Python thrashes
+            # the 512MB cgroup (anon 499MB, max events 22082) before progress starts.
+            try:
+                _pref_num = 0
+                try:
+                    _pref_num = int(str(preferred_quality or "").lower().replace("p", ""))
+                except Exception:
+                    _pref_num = 0
+                _need_res = _pref_num if _pref_num else 720
+                _sort_res = _pref_num if _pref_num else 1080
+                _o_vis = dict(ydl_opts)
+                _o_vis.pop('cookiefile', None)
+                _o_vis.update({
+                    'extractor_args': {'youtube': {'player_client': ['visionos'], 'fetch_pot': ['never']}},
+                    'js_runtimes': {},
+                    'ignore_no_formats_error': True,
+                    'socket_timeout': 20, 'retries': 1, 'extractor_retries': 1, 'fragment_retries': 3,
+                    'format': 'bv*+ba/b', 'format_sort': [f'res:{_sort_res}'],
+                    'outtmpl': os.path.join(output_dir, '%(id)s_visionos.%(ext)s'),
+                    'merge_output_format': 'mp4', 'ffmpeg_location': ffmpeg_path, 'max_filesize': cap_bytes,
+                })
+                if _diag_dl:
+                    _diag_stage("download: visionos probe starting", f"clients=visionos js_runtimes=none fetch_pot=never cookies=no proxy={'yes' if _o_vis.get('proxy') else 'no'} need_res={_need_res} sort_res={_sort_res} {_diag_memory_info()}")
+                with yt_dlp.YoutubeDL(_o_vis) as _ydl_vis:
+                    _info_vis = _ydl_vis.extract_info(_dl_url, download=False)
+                    _fmts_vis = []
+                    _max_res_vis = 0
+                    if isinstance(_info_vis, dict):
+                        for _f_vis in (_info_vis.get('formats') or []):
+                            try:
+                                if _f_vis.get('vcodec') in (None, 'none'):
+                                    continue
+                                if str(_f_vis.get('protocol') or '').lower() == 'mhtml':
+                                    continue
+                                _w_vis = int(_f_vis.get('width') or 0)
+                                _h_vis = int(_f_vis.get('height') or 0)
+                                _res_vis = min(_w_vis, _h_vis) if (_w_vis and _h_vis) else max(_w_vis, _h_vis)
+                                if _res_vis:
+                                    _fmts_vis.append(f"{_f_vis.get('format_id')}:{_w_vis}x{_h_vis}")
+                                    _max_res_vis = max(_max_res_vis, _res_vis)
+                            except Exception:
+                                pass
+                    if _diag_dl:
+                        _diag_stage("download: visionos probe returned", f"formats={len((_info_vis or {}).get('formats') or []) if isinstance(_info_vis, dict) else 'n/a'} video_formats={','.join(_fmts_vis[:20]) or 'none'} max_res={_max_res_vis} need_res={_need_res}")
+                    if isinstance(_info_vis, dict) and _max_res_vis >= _need_res:
+                        if _diag_dl:
+                            _diag_stage("download: visionos download starting", f"max_res={_max_res_vis} need_res={_need_res} {_diag_memory_info()}")
+                        try:
+                            _info_dl_vis = _ydl_vis.process_ie_result(_info_vis, download=True)
+                        except AttributeError:
+                            _info_dl_vis = _ydl_vis.extract_info(_dl_url, download=True)
+                        _info_use_vis = _info_dl_vis if isinstance(_info_dl_vis, dict) else _info_vis
+                        _path_vis = _ydl_vis.prepare_filename(_info_use_vis)
+                        if not os.path.exists(_path_vis) and os.path.exists(os.path.splitext(_path_vis)[0] + ".mp4"):
+                            _path_vis = os.path.splitext(_path_vis)[0] + ".mp4"
+                        if os.path.exists(_path_vis) and os.path.getsize(_path_vis) > 1000:
+                            if os.path.getsize(_path_vis) > cap_bytes:
+                                os.remove(_path_vis)
+                                raise ValueError("FILE_TOO_LARGE")
+                            _w2_vis = int(_info_use_vis.get('width') or 0)
+                            _h2_vis = int(_info_use_vis.get('height') or 0)
+                            _actual_vis = min(_w2_vis, _h2_vis) if (_w2_vis and _h2_vis) else max(_w2_vis, _h2_vis)
+                            if _actual_vis >= 1080: _qual_vis = "1080p"
+                            elif _actual_vis >= 720: _qual_vis = "720p"
+                            elif _actual_vis >= 480: _qual_vis = "480p"
+                            elif _actual_vis >= 360: _qual_vis = "360p"
+                            elif _actual_vis >= 240: _qual_vis = "240p"
+                            else: _qual_vis = f"{_actual_vis}p" if _actual_vis else "visionos"
+                            if _diag_dl:
+                                _diag_stage("download: visionos download returned", f"path={os.path.basename(_path_vis)} quality={_qual_vis} size_mb={os.path.getsize(_path_vis)/(1024*1024):.1f} {_diag_memory_info()}")
+                            save_to_file_cache(url, "video", _path_vis)
+                            return [_path_vis], _qual_vis, f"{os.path.getsize(_path_vis)/(1024*1024):.1f}MB"
+                        if _diag_dl:
+                            _diag_stage("download: visionos produced no file", f"path={_path_vis}")
+                    elif _diag_dl:
+                        _diag_stage("download: visionos too low, falling through to Deno tiers", f"max_res={_max_res_vis} need_res={_need_res}")
+            except ValueError:
+                raise
+            except Exception as _e_vis:
+                if _diag_dl:
+                    _diag_stage("download: visionos attempt failed, falling through to Deno tiers", f"{type(_e_vis).__name__}: {str(_e_vis)[:350]}")
+            try:
+                import gc as _gc_vis
+                _gc_vis.collect()
+                try:
+                    import ctypes as _ct_vis
+                    _ct_vis.CDLL("libc.so.6").malloc_trim(0)
+                except Exception:
+                    pass
+                if _diag_dl:
+                    _diag_stage("download: memory trim before Deno tiers", _diag_memory_info())
+            except Exception:
+                pass
         tiers = [
             ("1080p", "bv*[height<=1080]+ba/b[height<=1080]"),
             ("720p", "bv*[height<=720]+ba/b[height<=720]"),
@@ -6824,7 +6930,7 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     _diag_started = time.time()
     _diag_done = None
     _diag_watch_task = None
-    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG4)" if _diag_yt else "🔍 Checking link...")
+    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG5)" if _diag_yt else "🔍 Checking link...")
     if _diag_yt:
         _diag_begin(url, user_id, chat_id)
         _diag_done = asyncio.Event()
@@ -7044,7 +7150,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V97-DIAG4"
+BOT_VERSION = "V97-DIAG5"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
@@ -8346,7 +8452,7 @@ async def on_telegram_error(update, context):
             _conflict_warned["ts"] = now
             logger.error(f"TELEGRAM CONFLICT: duplicate instance polling: {err}")
             try:
-                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG4). Then restart this one.")
+                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG5). Then restart this one.")
             except Exception: pass
             await _diag_report(context.bot, "telegram polling conflict / duplicate instance", chat_id=ADMIN_ID)
         return
@@ -8401,7 +8507,7 @@ def run_telegram_bot():
         asyncio.create_task(state_sync_loop())
         await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         asyncio.create_task(_diag_startup_report(app.bot))
-        print(f"Bot started! V97-DIAG4 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
+        print(f"Bot started! V97-DIAG5 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
         await asyncio.Event().wait()
     loop.run_until_complete(start_bot())
 
