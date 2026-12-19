@@ -1,5 +1,19 @@
 # ============================================================
-# BOT V97-DIAG9+WEB - exact DIAG9 working base + one small YouTube fix.
+# BOT V97-DIAG9+WEB22 - DIAG9+WEB + last-round HLS/POT ways + warnings.
+# Evidence: Gmail video qUHfgH6y8G0 (49s, not a Short) fails every probe
+# formats=0 or storyboard-only 4, including plain web/tv/mweb round, while
+# Katana Short downloaded 1080p in 10.9s on the same service. Bot hid
+# yt-dlp warnings (quiet/no_warnings) so the reason was invisible, and the
+# safe format threw away all HLS (m3u8) formats, which is what ios and
+# web_safari clients return.
+# Fix (YouTube video only, only when no candidate at all): capture yt-dlp
+# warnings into the Telegram stage report; try ios/web_safari/android HLS
+# ways; then try mweb/web with fetch_pot=auto in case a PO-token provider
+# is present. Working DIAG9 ways run first, unchanged.
+# Metadata, other platforms, cache, quality choice unchanged.
+# ============================================================
+# ============================================================
+# BOT V97-DIAG9+WEB2 - exact DIAG9 working base + one small YouTube fix.
 # Evidence: Katana 9BBwSCiBX98 fails on DIAG12 and on DIAG9 the same way.
 # Checking/metadata ok (formats=4, storyboard only), visionos formats=0,
 # android_vr formats=0, meta_clients formats=4, web_embedded/tv_samsung
@@ -204,7 +218,7 @@ logger = logging.getLogger(__name__)
 # ===== V97-DIAG1: Telegram diagnostics (YouTube checking only) =====
 import collections as _diag_collections
 import socket as _diag_socket
-_DIAG_VERSION = "V97-DIAG9+WEB"
+_DIAG_VERSION = "V97-DIAG9+WEB2"
 _DIAG_BOOT_TIME = time.time()
 _DIAG_LOG = _diag_collections.deque(maxlen=250)
 _DIAG_LOCK = threading.Lock()
@@ -5471,6 +5485,10 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                          "+ba[protocol!=?m3u8][protocol!=?m3u8_native]"
                          "/b[format_id!=?616][format_id!=?356][format_id!=?721]"
                          "[protocol!=?m3u8][protocol!=?m3u8_native]")
+            # DIAG9+WEB2: last-round only. ios/web_safari return HLS formats;
+            # the safe format above throws them all away.
+            _HLS_FMT = ("bv*[format_id!=?616][format_id!=?356][format_id!=?721]"
+                        "+ba/b[format_id!=?616][format_id!=?356][format_id!=?721]")
 
             def _pp_hook(_d):
                 try:
@@ -5569,7 +5587,28 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                         _diag_stage(f"download: {_cand[0]} download failed", f"{type(_e_dl).__name__}: {str(_e_dl)[:350]}")
                     return None
 
-            def _probe_attempt(_label, _clients, _use_cookies, _runtime, _route="warp", _sort_override=None):
+            class _YtWarnLogger:
+                # DIAG9+WEB2: yt-dlp warnings were hidden by no_warnings, so
+                # formats=4 gave no reason. Capture them for the report.
+                def __init__(self):
+                    self.msgs = []
+                def debug(self, _m):
+                    pass
+                def info(self, _m):
+                    pass
+                def warning(self, _m):
+                    _t = str(_m or "").replace("WARNING: ", "").strip()
+                    if _t:
+                        self.msgs.append(_t[:220])
+                def error(self, _m):
+                    _t = str(_m or "").replace("ERROR: ", "").strip()
+                    if _t:
+                        self.msgs.append(_t[:220])
+                def text(self):
+                    return " || ".join(self.msgs[-3:])[:320] or "none"
+
+            def _probe_attempt(_label, _clients, _use_cookies, _runtime, _route="warp", _sort_override=None, _fetch_pot="never", _allow_hls=False):
+                _warn_logger = _YtWarnLogger()
                 _opts = dict(ydl_opts)
                 if _route == "direct":
                     _opts.pop('proxy', None)
@@ -5579,10 +5618,11 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                     _opts.pop('cookiefile', None)
                 _eff_sort = _sort_override or _sort_res
                 _opts.update({
-                    'extractor_args': {'youtube': {'player_client': list(_clients), 'fetch_pot': ['never']}},
+                    'extractor_args': {'youtube': {'player_client': list(_clients), 'fetch_pot': [_fetch_pot]}},
+                    'logger': _warn_logger, 'no_warnings': False,
                     'ignore_no_formats_error': True,
                     'socket_timeout': 20, 'retries': 1, 'extractor_retries': 1, 'fragment_retries': 3,
-                    'format': _SAFE_FMT, 'format_sort': [f'res:{_eff_sort}'],
+                    'format': _HLS_FMT if _allow_hls else _SAFE_FMT, 'format_sort': [f'res:{_eff_sort}'],
                     'postprocessor_hooks': [_pp_hook],
                     'outtmpl': os.path.join(output_dir, f'%(id)s_{_label}.%(ext)s'),
                     'merge_output_format': 'mp4', 'ffmpeg_location': ffmpeg_path, 'max_filesize': cap_bytes,
@@ -5596,7 +5636,7 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                     _opts['js_runtimes'] = {}
                     _runtime_txt = "none"
                 if _diag_dl:
-                    _diag_stage(f"download: {_label} probe starting", f"clients={','.join(_clients)} js_runtimes={_runtime_txt} ejs={'yes' if _ejs_ok else 'missing'} fetch_pot=never cookies={'yes' if _opts.get('cookiefile') else 'no'} route={_route} proxy={'yes' if _opts.get('proxy') else 'no'} need_res={_need_res} sort_res={_eff_sort} safe_format=yes {_diag_memory_info()}")
+                    _diag_stage(f"download: {_label} probe starting", f"clients={','.join(_clients)} js_runtimes={_runtime_txt} ejs={'yes' if _ejs_ok else 'missing'} fetch_pot={_fetch_pot} hls={'yes' if _allow_hls else 'no'} cookies={'yes' if _opts.get('cookiefile') else 'no'} route={_route} proxy={'yes' if _opts.get('proxy') else 'no'} need_res={_need_res} sort_res={_eff_sort} safe_format=yes {_diag_memory_info()}")
                 try:
                     with yt_dlp.YoutubeDL(_opts) as _ydl:
                         _info = _ydl.extract_info(_dl_url, download=False)
@@ -5618,7 +5658,7 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                                     continue
                                 _max_res_all = max(_max_res_all, _res)
                                 _note = str(_f.get('format_note') or '').lower()
-                                if str(_f.get('format_id')) in ('616', '356', '721') or _proto in ('m3u8', 'm3u8_native') or 'premium' in _note or 'drm' in _note:
+                                if str(_f.get('format_id')) in ('616', '356', '721') or (_proto in ('m3u8', 'm3u8_native') and not _allow_hls) or 'premium' in _note or 'drm' in _note:
                                     continue
                                 _fmts.append(f"{_f.get('format_id')}:{_w}x{_h}")
                                 _max_res = max(_max_res, _res)
@@ -5629,14 +5669,14 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                         if isinstance(_info, dict):
                             _req = _info.get('requested_formats') or []
                             _chosen = "+".join(str(_r.get('format_id')) for _r in _req if isinstance(_r, dict)) or str(_info.get('format_id') or "")
-                        _diag_stage(f"download: {_label} probe returned", f"formats={len((_info or {}).get('formats') or []) if isinstance(_info, dict) else 'n/a'} video_formats={','.join(_fmts[:20]) or 'none'} max_res={_max_res} max_all={_max_res_all} need_res={_need_res} chosen={_chosen or 'none'} title={str((_info or {}).get('title') or '')[:100] if isinstance(_info, dict) else ''}")
+                        _diag_stage(f"download: {_label} probe returned", f"formats={len((_info or {}).get('formats') or []) if isinstance(_info, dict) else 'n/a'} video_formats={','.join(_fmts[:20]) or 'none'} max_res={_max_res} max_all={_max_res_all} need_res={_need_res} chosen={_chosen or 'none'} warn={_warn_logger.text()} title={str((_info or {}).get('title') or '')[:100] if isinstance(_info, dict) else ''}")
                     if isinstance(_info, dict) and _max_res > 0:
                         return (_label, _max_res, _opts, _info)
                     return None
                 except Exception as _e_probe:
                     _note_chain_error(_e_probe)
                     if _diag_dl:
-                        _diag_stage(f"download: {_label} probe failed", f"{type(_e_probe).__name__}: {str(_e_probe)[:350]}")
+                        _diag_stage(f"download: {_label} probe failed", f"{type(_e_probe).__name__}: {str(_e_probe)[:250]} warn={_warn_logger.text()}")
                     return None
 
             def _run_attempts(_attempts):
@@ -5744,6 +5784,38 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                         ("mweb_qjs_cookies", ["mweb"], True, "quickjs", "warp"),
                     ]
                 _result = _run_attempts(_web_attempts)
+                if _result:
+                    return _result
+                _result = _try_candidates()
+                if _result:
+                    return _result
+            if not _candidates:
+                # DIAG9+WEB2: still no video at all. Try HLS ways bot threw
+                # away, then PO-token-auto ways, before direct/lux.
+                _memory_trim("before hls round")
+                if _diag_dl:
+                    _diag_stage("download: no candidate, hls round starting", f"need_res={_need_res} {_diag_memory_info()}")
+                _hls_attempts = [
+                    ("ios_hls", ["ios"], False, "none", "warp", None, "never", True),
+                ]
+                if cookiefile:
+                    _hls_attempts.append(("web_safari_hls_cookies", ["web_safari"], True, "none", "warp", None, "never", True))
+                if _qjs_path and cookiefile:
+                    _hls_attempts.append(("web_safari_qjs_hls_cookies", ["web_safari"], True, "quickjs", "warp", None, "never", True))
+                _hls_attempts.append(("android_hls", ["android"], False, "none", "warp", None, "never", True))
+                _result = _run_attempts(_hls_attempts)
+                if _result:
+                    return _result
+                _result = _try_candidates()
+                if _result:
+                    return _result
+            if not _candidates and _qjs_path and cookiefile:
+                if _diag_dl:
+                    _diag_stage("download: no candidate, pot round starting", f"need_res={_need_res} {_diag_memory_info()}")
+                _result = _run_attempts([
+                    ("mweb_pot_cookies", ["mweb"], True, "quickjs", "warp", None, "auto"),
+                    ("web_pot_cookies", ["web"], True, "quickjs", "warp", None, "auto"),
+                ])
                 if _result:
                     return _result
                 _result = _try_candidates()
@@ -7452,7 +7524,7 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     _diag_started = time.time()
     _diag_done = None
     _diag_watch_task = None
-    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG9+WEB)" if _diag_yt else "🔍 Checking link...")
+    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG9+WEB2)" if _diag_yt else "🔍 Checking link...")
     if _diag_yt:
         _diag_begin(url, user_id, chat_id)
         _diag_done = asyncio.Event()
@@ -7681,7 +7753,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V97-DIAG9+WEB"
+BOT_VERSION = "V97-DIAG9+WEB2"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
@@ -9030,7 +9102,7 @@ async def on_telegram_error(update, context):
             _conflict_warned["ts"] = now
             logger.error(f"TELEGRAM CONFLICT: duplicate instance polling: {err}")
             try:
-                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG9+WEB). Then restart this one.")
+                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG9+WEB2). Then restart this one.")
             except Exception: pass
             await _diag_report(context.bot, "telegram polling conflict / duplicate instance", chat_id=ADMIN_ID)
         return
@@ -9086,7 +9158,7 @@ def run_telegram_bot():
         asyncio.create_task(_flush_pending_meta_cards(app.bot))
         await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         asyncio.create_task(_diag_startup_report(app.bot))
-        print(f"Bot started! V97-DIAG9+WEB Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
+        print(f"Bot started! V97-DIAG9+WEB2 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
         await asyncio.Event().wait()
     loop.run_until_complete(start_bot())
 
