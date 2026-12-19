@@ -1,4 +1,12 @@
 # ============================================================
+# BOT V97-DIAG2-FIX1 - DIAG1 + first YouTube checking fix only.
+# Evidence from DIAG1: duplicate removed, WARP warp=on, Deno/cookies present,
+# stall inside metadata extract_info, then process restarted before 45s report.
+# Fix: YouTube metadata opts get socket_timeout=15, retries=1, extractor_retries=1.
+# Diagnostics: memory readings added; stall reports now 15/30/45/90/180/300/600s.
+# No other downloader, metadata card format, clients, cookies, WARP, or formats changed.
+# ============================================================
+# ============================================================
 # BOT V97-DIAG1 - V97 exact base + Telegram diagnostics ONLY.
 # Purpose: stop reading Render logs for the YouTube "Checking link" stall.
 # - Startup report sent to admin in Telegram (version/pid/yt-dlp/Deno/cookies/WARP).
@@ -90,24 +98,14 @@ logger = logging.getLogger(__name__)
 # ===== V97-DIAG1: Telegram diagnostics (YouTube checking only) =====
 import collections as _diag_collections
 import socket as _diag_socket
-_DIAG_VERSION = "V97-DIAG1"
+_DIAG_VERSION = "V97-DIAG2"
 _DIAG_BOOT_TIME = time.time()
 _DIAG_LOG = _diag_collections.deque(maxlen=250)
 _DIAG_LOCK = threading.Lock()
 _DIAG_STATE = {"active": False, "url": "", "video_id": "", "started": 0.0, "duration": 0.0,
                "stage": "idle", "detail": "", "history": [], "user_id": None, "chat_id": None,
                "result": "not run yet"}
-_DIAG_WATCH_THRESHOLDS = (15, 45, 90, 180, 300, 600)
-_DIAG_TASKS = set()
-
-def _diag_fire(coro):
-    try:
-        _task = asyncio.create_task(coro)
-        _DIAG_TASKS.add(_task)
-        _task.add_done_callback(_DIAG_TASKS.discard)
-        return _task
-    except Exception:
-        return None
+_DIAG_WATCH_THRESHOLDS = (15, 30, 45, 90, 180, 300, 600)
 
 class _DiagLogHandler(logging.Handler):
     def emit(self, record):
@@ -229,6 +227,47 @@ def _diag_proxy_socket():
     except Exception as e:
         return f"closed/error {type(e).__name__}: {e}"
 
+
+def _diag_memory_info():
+    try:
+        _parts = []
+        try:
+            _status = {}
+            with open("/proc/self/status", "r", errors="ignore") as _f:
+                for _line in _f:
+                    if ":" in _line:
+                        _k, _v = _line.split(":", 1)
+                        _status[_k.strip()] = _v.strip()
+            for _k in ("VmRSS", "VmHWM", "VmSize", "Threads"):
+                if _status.get(_k):
+                    _parts.append(f"{_k}={_status[_k]}")
+        except Exception:
+            pass
+        for _cur_path, _max_path, _label in (
+            ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.max", "cgroup"),
+            ("/sys/fs/cgroup/memory/memory.usage_in_bytes", "/sys/fs/cgroup/memory/memory.limit_in_bytes", "cgroup1"),
+        ):
+            try:
+                if os.path.exists(_cur_path):
+                    _cur = open(_cur_path).read().strip()
+                    _max = open(_max_path).read().strip() if os.path.exists(_max_path) else "?"
+                    def _mb(_x):
+                        try:
+                            return f"{int(_x) / (1024 * 1024):.0f}MB"
+                        except Exception:
+                            return str(_x)
+                    _parts.append(f"{_label}={_mb(_cur)}/{_mb(_max)}")
+                    break
+            except Exception:
+                pass
+        try:
+            _parts.append("load=" + ",".join(f"{_x:.2f}" for _x in os.getloadavg()))
+        except Exception:
+            pass
+        return " ".join(_parts) if _parts else "unknown"
+    except Exception as e:
+        return f"error {type(e).__name__}: {e}"
+
 def _diag_snapshot(reason=""):
     try:
         with _DIAG_LOCK:
@@ -261,6 +300,7 @@ def _diag_snapshot(reason=""):
             f"Time: {time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(_now))}",
             f"Process: pid={os.getpid()} threads={threading.active_count()} uptime={_now - _DIAG_BOOT_TIME:.0f}s host={_diag_socket.gethostname()}",
             f"Render: service={os.getenv('RENDER_SERVICE_NAME') or 'unknown'} instance={os.getenv('RENDER_INSTANCE_ID') or 'unknown'}",
+            f"Memory: {_diag_memory_info()}",
             f"Checking: active={bool(_state.get('active'))} elapsed={_elapsed:.1f}s result={_state.get('result')}",
             f"Stage: {_state.get('stage')}",
         ]
@@ -2392,15 +2432,15 @@ def get_social_metadata(link):
         _is_yt76 = ("youtube.com" in (link or "").lower() or "youtu.be" in (link or "").lower())
         if _is_yt76:
             _diag_stage("metadata: building YouTube opts")
-            ydl_meta_opts = _yt_ydl_opts_for_youtube({"skip_download": True, "noplaylist": True})
+            ydl_meta_opts = _yt_ydl_opts_for_youtube({"skip_download": True, "noplaylist": True, "socket_timeout": 15, "retries": 1, "extractor_retries": 1})
             try:
                 if os.path.exists("cookies.txt"): ydl_meta_opts["cookiefile"] = "cookies.txt"
             except Exception: pass
-            _diag_stage("metadata: opts ready", f"proxy={'yes' if ydl_meta_opts.get('proxy') else 'no'} cookies={'yes' if ydl_meta_opts.get('cookiefile') else 'no'}")
+            _diag_stage("metadata: opts ready", f"proxy={'yes' if ydl_meta_opts.get('proxy') else 'no'} cookies={'yes' if ydl_meta_opts.get('cookiefile') else 'no'} socket_timeout={ydl_meta_opts.get('socket_timeout')} retries={ydl_meta_opts.get('retries')} extractor_retries={ydl_meta_opts.get('extractor_retries')}")
         else:
             ydl_meta_opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True}
         if _is_yt76:
-            _diag_stage("metadata: extract_info starting")
+            _diag_stage("metadata: extract_info starting", _diag_memory_info())
         with yt_dlp.YoutubeDL(ydl_meta_opts) as ydl:
             info = ydl.extract_info(link, download=False)
         if _is_yt76:
@@ -6612,12 +6652,12 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     _diag_started = time.time()
     _diag_done = None
     _diag_watch_task = None
-    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG1)" if _diag_yt else "🔍 Checking link...")
+    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG2)" if _diag_yt else "🔍 Checking link...")
     if _diag_yt:
         _diag_begin(url, user_id, chat_id)
         _diag_done = asyncio.Event()
         _diag_watch_task = asyncio.create_task(_diag_watchdog(context.bot, chat_id, status_preview, _diag_started, _diag_done, user_id=user_id))
-        _diag_fire(_diag_send(context.bot, f"🧪 {_DIAG_VERSION} YouTube checking started\nVideo: {_diag_video_id(url) or 'unknown'}\nURL: {url}\nStage: metadata\nAutomatic stall reports will come here. Send /ytdiag when the bot is responsive for current stage + recent logs."))
+        await _diag_send(context.bot, f"🧪 {_DIAG_VERSION} YouTube checking started\nVideo: {_diag_video_id(url) or 'unknown'}\nURL: {url}\nStage: metadata\nAutomatic stall reports will come here. Send /ytdiag when the bot is responsive for current stage + recent logs.")
     # PART 3: fetch metadata BEFORE the quality/format menu
     meta = None
     try:
@@ -6651,9 +6691,9 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             _diag_watch_task.cancel()
         _diag_end("meta ok" if meta else "fallback used")
         if _diag_elapsed >= 15 or not meta:
-            _diag_fire(_diag_report(context.bot, "YouTube checking finished", chat_id=ADMIN_ID))
+            await _diag_report(context.bot, "YouTube checking finished", chat_id=ADMIN_ID)
         else:
-            _diag_fire(_diag_send(context.bot, f"✅ {_DIAG_VERSION} YouTube checking done in {_diag_elapsed:.1f}s\nTitle: {str((meta or {}).get('title') or title)[:160]}\nPlatform: {(meta or {}).get('platform', 'unknown')}\nDuration: {dur}"))
+            await _diag_send(context.bot, f"✅ {_DIAG_VERSION} YouTube checking done in {_diag_elapsed:.1f}s\nTitle: {str((meta or {}).get('title') or title)[:160]}\nPlatform: {(meta or {}).get('platform', 'unknown')}\nDuration: {dur}")
     # PART 4: limits + credit cost (10 min / 200 MB defaults, >100 MB = 3 credits)
     _credit_cost = 1
     if meta:
@@ -6832,7 +6872,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V97-DIAG1"
+BOT_VERSION = "V97-DIAG2"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
@@ -8100,7 +8140,7 @@ async def on_telegram_error(update, context):
             _conflict_warned["ts"] = now
             logger.error(f"TELEGRAM CONFLICT: duplicate instance polling: {err}")
             try:
-                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG1). Then restart this one.")
+                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG2). Then restart this one.")
             except Exception: pass
             await _diag_report(context.bot, "telegram polling conflict / duplicate instance", chat_id=ADMIN_ID)
         return
@@ -8154,8 +8194,8 @@ def run_telegram_bot():
         asyncio.create_task(queue_processor(app.bot))
         asyncio.create_task(state_sync_loop())
         await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
-        _diag_fire(_diag_startup_report(app.bot))
-        print(f"Bot started! V97-DIAG1 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
+        asyncio.create_task(_diag_startup_report(app.bot))
+        print(f"Bot started! V97-DIAG2 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
         await asyncio.Event().wait()
     loop.run_until_complete(start_bot())
 
