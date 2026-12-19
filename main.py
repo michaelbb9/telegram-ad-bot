@@ -1,4 +1,20 @@
 # ============================================================
+# BOT V97-DIAG7-FIX6 - DIAG6 + QuickJS YouTube chain + metadata pre-send.
+# DIAG6 evidence: checking meta ok 16.7s formats=4 title=#publicprank. Download visionos
+# probe formats=0 max_res=0 (made-for-kids style answer), then 1080p Deno tier spawned
+# deno pid=105 227MB beside python 208MB, cgroup hit 512MB/512MB with max events=682,
+# and the bot restarted. No video and no metadata card: send_meta_after only ran after a
+# successful download, so process death lost both.
+# Fix: after visionos, probe web_embedded/tv_samsung with tiny QuickJS-NG qjs (downloaded
+# like wgcf/wireproxy, ~2MB) instead of Deno, signed-out then cookies, then android_vr and
+# the metadata client combo with no JS runtime. Download immediately when a probe meets the
+# selected quality; otherwise keep the best candidate and download it after the chain rather
+# than thrashing/restarting. YouTube video no longer falls through to Deno tiers/direct/
+# per-client Deno fallbacks; Lux remains, then a clean error. Metadata card is pre-sent
+# before the fresh YouTube download engine starts (and not duplicated after success), so it
+# survives even if the process dies. Checking, WARP, cookies, quality order unchanged.
+# ============================================================
+# ============================================================
 # BOT V97-DIAG6-FIX5 - DIAG5 + metadata card carry-through fix only.
 # DIAG5 evidence: visionos probe formats=186 max_res=2160, 1080p 5.4MB downloaded,
 # engine returned 20.4s, memory.events max=0. Download fixed. Metadata card missing because
@@ -145,7 +161,7 @@ logger = logging.getLogger(__name__)
 # ===== V97-DIAG1: Telegram diagnostics (YouTube checking only) =====
 import collections as _diag_collections
 import socket as _diag_socket
-_DIAG_VERSION = "V97-DIAG6"
+_DIAG_VERSION = "V97-DIAG7"
 _DIAG_BOOT_TIME = time.time()
 _DIAG_LOG = _diag_collections.deque(maxlen=250)
 _DIAG_LOCK = threading.Lock()
@@ -415,6 +431,11 @@ def _diag_snapshot(reason=""):
         except Exception:
             _queue_txt = "unknown"
         _base_dir = os.path.dirname(os.path.abspath(__file__))
+        try:
+            import importlib.util as _ilu_diag
+            _ejs_txt = "yes" if _ilu_diag.find_spec("yt_dlp_ejs") is not None else "missing"
+        except Exception:
+            _ejs_txt = "unknown"
         _lines = [
             f"🧪 YouTube diagnostics {_DIAG_VERSION}",
             f"Reason: {reason or 'manual'}",
@@ -432,6 +453,7 @@ def _diag_snapshot(reason=""):
             f"URL: {_state.get('url') or 'none'}",
             f"Python: {sys.version.split()[0]} yt-dlp: {_ytdlp_ver}",
             f"Deno: which={shutil.which('deno') or 'not found'} file={_diag_file_info(os.path.join(_base_dir, '.deno', 'bin', 'deno'))}",
+            f"QuickJS: which={shutil.which('qjs') or 'not found'} file={_diag_file_info(os.path.join(_base_dir, '.quickjs', 'bin', 'qjs'))} yt-dlp-ejs={_ejs_txt}",
             f"Cookies: {_diag_file_info('cookies.txt')}",
             f"WARP env: ENABLE_WARP={os.getenv('ENABLE_WARP', '1')} env_proxy_set={bool((os.getenv('YTDLP_PROXY') or os.getenv('YT_PROXY') or '').strip())}",
             f"WARP proxy: {_diag_proxy_kind()} socket={_diag_proxy_socket()} proc={_proc_txt}",
@@ -443,7 +465,7 @@ def _diag_snapshot(reason=""):
             "Stage history:",
         ]
         _lines += (_history[-35:] or ["none"])
-        _keys = ("[diag]", "warp", "deno", "youtube", "yt-dlp", "metadata", "download", "get_social_metadata",
+        _keys = ("[diag]", "warp", "deno", "quickjs", "qjs", "ejs", "youtube", "yt-dlp", "metadata", "download", "get_social_metadata",
                  "fetch_url_metadata", "conflict", "error", "warning", "traceback", "bot started")
         _picked = [_m for _ts, _m in _logs if any(_k in _m.lower() for _k in _keys)]
         if not _picked:
@@ -537,6 +559,73 @@ if os.path.isdir(_DENO_BIN):
     logger.info(f"Deno path added: {_DENO_BIN}, found={shutil.which('deno')}")
 else:
     logger.warning("Deno folder .deno/bin not found: YouTube may fail")
+# ======================================================
+
+# ===== DIAG7: QuickJS-NG qjs (tiny JS runtime instead of Deno) =====
+_QJS_PATH = None
+def _yt_ejs_available():
+    try:
+        import importlib.util as _ilu_ejs
+        return _ilu_ejs.find_spec("yt_dlp_ejs") is not None
+    except Exception:
+        return False
+
+def _ensure_qjs():
+    """DIAG7: return path to qjs, downloading QuickJS-NG like wgcf/wireproxy if missing.
+    Deno peaked at 227MB in DIAG6 and killed the 512MB instance; qjs is ~2MB on disk
+    and a small interpreter process, so web_embedded/tv_samsung JS challenges can run
+    without thrashing. Returns None on failure; caller falls back to no-JS clients."""
+    global _QJS_PATH
+    try:
+        if _QJS_PATH and os.path.isfile(_QJS_PATH) and os.access(_QJS_PATH, os.X_OK):
+            return _QJS_PATH
+        _which = shutil.which("qjs")
+        if _which:
+            _QJS_PATH = _which
+            _diag_stage("quickjs: found on PATH", _which)
+            return _QJS_PATH
+        _bin_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".quickjs", "bin")
+        os.makedirs(_bin_dir, exist_ok=True)
+        _qjs = os.path.join(_bin_dir, "qjs")
+        if os.path.isfile(_qjs) and os.path.getsize(_qjs) > 500000:
+            os.chmod(_qjs, 0o755)
+            _QJS_PATH = _qjs
+            _diag_stage("quickjs: cached binary", f"size={os.path.getsize(_qjs)}")
+            return _QJS_PATH
+        import platform as _plat_qjs
+        _machine = (_plat_qjs.machine() or "").lower()
+        _asset = "qjs-linux-aarch64" if _machine in ("aarch64", "arm64") else "qjs-linux-x86_64"
+        _url = f"https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/{_asset}"
+        _diag_stage("quickjs: downloading", f"asset={_asset} machine={_machine or 'unknown'}")
+        _tmp = _qjs + ".tmp"
+        with requests.get(_url, stream=True, timeout=30) as _resp:
+            _resp.raise_for_status()
+            with open(_tmp, "wb") as _fh:
+                for _chunk in _resp.iter_content(chunk_size=65536):
+                    if _chunk:
+                        _fh.write(_chunk)
+        with open(_tmp, "rb") as _fh:
+            _magic = _fh.read(4)
+        if _magic != b"\x7fELF" or os.path.getsize(_tmp) <= 500000:
+            try: os.remove(_tmp)
+            except Exception: pass
+            _diag_stage("quickjs: download invalid", f"magic={_magic!r} size={os.path.getsize(_tmp) if os.path.exists(_tmp) else 0}")
+            return None
+        os.replace(_tmp, _qjs)
+        os.chmod(_qjs, 0o755)
+        try:
+            _ver = subprocess.run([_qjs, "--help"], capture_output=True, text=True, timeout=5)
+            _ver_txt = ((_ver.stdout or "") + (_ver.stderr or "")).strip().splitlines()
+            _ver_txt = _ver_txt[0][:120] if _ver_txt else "no version output"
+        except Exception as _ve:
+            _ver_txt = f"version check failed {type(_ve).__name__}: {_ve}"
+        _QJS_PATH = _qjs
+        _diag_stage("quickjs: ready", f"size={os.path.getsize(_qjs)} {_ver_txt} ejs={'yes' if _yt_ejs_available() else 'missing'}")
+        return _QJS_PATH
+    except Exception as e:
+        logger.warning(f"DIAG7: _ensure_qjs failed: {e}")
+        _diag_stage("quickjs: ensure failed", f"{type(e).__name__}: {str(e)[:300]}")
+        return None
 # ======================================================
 
 _WARP_PROC = None
@@ -2782,10 +2871,10 @@ async def send_meta_after(bot, chat_id, url, meta, user_id=None):
         except Exception:
             pass
         if not m:
-            return
+            return False
         card = format_social_metadata(m)
         if not card:
-            return
+            return False
         # V16: attach main keyboard so grid stays after metadata card (it is the last message).
         _mkb = None
         if user_id is not None:
@@ -2793,13 +2882,16 @@ async def send_meta_after(bot, chat_id, url, meta, user_id=None):
             except Exception: _mkb = None
         try:
             await bot.send_message(chat_id=chat_id, text=card, parse_mode="Markdown", reply_markup=_mkb)
+            return True
         except Exception:
             try:
                 await bot.send_message(chat_id=chat_id, text=card, reply_markup=_mkb)
+                return True
             except Exception:
-                pass
+                return False
     except Exception as e:
         logger.warning(f"send_meta_after: {e}")
+        return False
 
 def build_reqch_panel():
     chans = get_required_channels()
@@ -5223,99 +5315,276 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
             if _diag_dl:
                 _diag_stage("download: video opts ready", f"proxy={'yes' if ydl_opts.get('proxy') else 'no'} cookies={'yes' if ydl_opts.get('cookiefile') else 'no'} socket_timeout=20 retries=1 extractor_retries=1 fragment_retries=3")
         if _is_yt76:
-            # DIAG5-FIX4: visionos first, no Deno. DIAG4 proved Deno+Python thrashes
-            # the 512MB cgroup (anon 499MB, max events 22082) before progress starts.
+            # DIAG7-FIX6: no-Deno YouTube chain. DIAG6: visionos formats=0 for a
+            # made-for-kids style Short, then Deno 227MB + Python 208MB hit the
+            # 512MB cgroup and restarted. So: visionos first; then web_embedded /
+            # tv_samsung with tiny QuickJS (signed-out, then cookies); then
+            # android_vr and the metadata combo with no JS runtime. A probe that
+            # meets the selected quality downloads immediately. Lower probes are
+            # kept as candidates and the best one downloads after the chain, so
+            # the user gets a real file at its actual quality instead of a restart.
+            # YouTube video never falls through to the Deno tiers below.
+            _pref_num = 0
             try:
+                _pref_num = int(str(preferred_quality or "").lower().replace("p", ""))
+            except Exception:
                 _pref_num = 0
+            _need_res = _pref_num if _pref_num else 720
+            _sort_res = _pref_num if _pref_num else 1080
+            _candidates = []
+            _download_tried = set()
+            _yt_chain_err = None
+            _yt_chain_blocked = False
+            _yt_chain_too_big = False
+            _qjs_path = None
+            _ejs_ok = _yt_ejs_available()
+
+            def _qual_label(_actual, _fallback=0):
                 try:
-                    _pref_num = int(str(preferred_quality or "").lower().replace("p", ""))
+                    _actual = int(_actual or 0)
                 except Exception:
-                    _pref_num = 0
-                _need_res = _pref_num if _pref_num else 720
-                _sort_res = _pref_num if _pref_num else 1080
-                _o_vis = dict(ydl_opts)
-                _o_vis.pop('cookiefile', None)
-                _o_vis.update({
-                    'extractor_args': {'youtube': {'player_client': ['visionos'], 'fetch_pot': ['never']}},
-                    'js_runtimes': {},
+                    _actual = 0
+                if not _actual:
+                    try:
+                        _actual = int(_fallback or 0)
+                    except Exception:
+                        _actual = 0
+                if _actual >= 1080: return "1080p"
+                if _actual >= 720: return "720p"
+                if _actual >= 480: return "480p"
+                if _actual >= 360: return "360p"
+                if _actual >= 240: return "240p"
+                return f"{_actual}p" if _actual else "unknown"
+
+            def _note_chain_error(_exc):
+                nonlocal _yt_chain_err, _yt_chain_blocked, _yt_chain_too_big
+                _yt_chain_err = _exc
+                _msg = str(_exc).lower()
+                if "file_too_large" in _msg:
+                    _yt_chain_too_big = True
+                if any(_x in _msg for _x in ("not a bot", "sign in to confirm", "429", "403", "forbidden")):
+                    _yt_chain_blocked = True
+
+            def _add_candidate(_cand):
+                if not _cand:
+                    return
+                if any(_c[0] == _cand[0] for _c in _candidates):
+                    return
+                _candidates.append(_cand)
+                _candidates.sort(key=lambda _c: _c[1], reverse=True)
+                del _candidates[4:]
+
+            def _download_candidate(_cand):
+                _label, _max_res, _opts, _info = _cand
+                if _diag_dl:
+                    _diag_stage(f"download: {_label} download starting", f"max_res={_max_res} need_res={_need_res} {_diag_memory_info()}")
+                with yt_dlp.YoutubeDL(_opts) as _ydl:
+                    try:
+                        _info_dl = _ydl.process_ie_result(_info, download=True)
+                    except AttributeError:
+                        _info_dl = _ydl.extract_info(_dl_url, download=True)
+                    _info_use = _info_dl if isinstance(_info_dl, dict) else _info
+                    _path = _ydl.prepare_filename(_info_use)
+                    if not os.path.exists(_path) and os.path.exists(os.path.splitext(_path)[0] + ".mp4"):
+                        _path = os.path.splitext(_path)[0] + ".mp4"
+                    if os.path.exists(_path) and os.path.getsize(_path) > 1000:
+                        if os.path.getsize(_path) > cap_bytes:
+                            os.remove(_path)
+                            raise ValueError("FILE_TOO_LARGE")
+                        _w2 = int(_info_use.get('width') or 0)
+                        _h2 = int(_info_use.get('height') or 0)
+                        _actual = min(_w2, _h2) if (_w2 and _h2) else max(_w2, _h2)
+                        _qual = _qual_label(_actual, _max_res)
+                        if _diag_dl:
+                            _diag_stage(f"download: {_label} download returned", f"path={os.path.basename(_path)} quality={_qual} size_mb={os.path.getsize(_path)/(1024*1024):.1f} {_diag_memory_info()}")
+                        # Only cache at/above the requested quality; a lower
+                        # fallback must not poison later auto downloads.
+                        if (_actual or _max_res) >= _need_res:
+                            save_to_file_cache(url, "video", _path)
+                        return [_path], _qual, f"{os.path.getsize(_path)/(1024*1024):.1f}MB"
+                    if _diag_dl:
+                        _diag_stage(f"download: {_label} produced no file", f"path={_path}")
+                    return None
+
+            def _try_download(_cand):
+                _download_tried.add(_cand[0])
+                try:
+                    return _download_candidate(_cand)
+                except Exception as _e_dl:
+                    _note_chain_error(_e_dl)
+                    if _diag_dl:
+                        _diag_stage(f"download: {_cand[0]} download failed", f"{type(_e_dl).__name__}: {str(_e_dl)[:350]}")
+                    return None
+
+            def _probe_attempt(_label, _clients, _use_cookies, _runtime, _route="warp"):
+                _opts = dict(ydl_opts)
+                if _route == "direct":
+                    _opts.pop('proxy', None)
+                if _use_cookies and cookiefile:
+                    _opts['cookiefile'] = cookiefile
+                else:
+                    _opts.pop('cookiefile', None)
+                _opts.update({
+                    'extractor_args': {'youtube': {'player_client': list(_clients), 'fetch_pot': ['never']}},
                     'ignore_no_formats_error': True,
                     'socket_timeout': 20, 'retries': 1, 'extractor_retries': 1, 'fragment_retries': 3,
                     'format': 'bv*+ba/b', 'format_sort': [f'res:{_sort_res}'],
-                    'outtmpl': os.path.join(output_dir, '%(id)s_visionos.%(ext)s'),
+                    'outtmpl': os.path.join(output_dir, f'%(id)s_{_label}.%(ext)s'),
                     'merge_output_format': 'mp4', 'ffmpeg_location': ffmpeg_path, 'max_filesize': cap_bytes,
                 })
+                if _runtime == "quickjs" and _qjs_path:
+                    _opts['js_runtimes'] = {'quickjs': {'path': _qjs_path}}
+                    if not _ejs_ok:
+                        _opts['remote_components'] = {'ejs:github'}
+                    _runtime_txt = "quickjs"
+                else:
+                    _opts['js_runtimes'] = {}
+                    _runtime_txt = "none"
                 if _diag_dl:
-                    _diag_stage("download: visionos probe starting", f"clients=visionos js_runtimes=none fetch_pot=never cookies=no proxy={'yes' if _o_vis.get('proxy') else 'no'} need_res={_need_res} sort_res={_sort_res} {_diag_memory_info()}")
-                with yt_dlp.YoutubeDL(_o_vis) as _ydl_vis:
-                    _info_vis = _ydl_vis.extract_info(_dl_url, download=False)
-                    _fmts_vis = []
-                    _max_res_vis = 0
-                    if isinstance(_info_vis, dict):
-                        for _f_vis in (_info_vis.get('formats') or []):
+                    _diag_stage(f"download: {_label} probe starting", f"clients={','.join(_clients)} js_runtimes={_runtime_txt} ejs={'yes' if _ejs_ok else 'missing'} fetch_pot=never cookies={'yes' if _opts.get('cookiefile') else 'no'} route={_route} proxy={'yes' if _opts.get('proxy') else 'no'} need_res={_need_res} sort_res={_sort_res} {_diag_memory_info()}")
+                try:
+                    with yt_dlp.YoutubeDL(_opts) as _ydl:
+                        _info = _ydl.extract_info(_dl_url, download=False)
+                    _fmts = []
+                    _max_res = 0
+                    if isinstance(_info, dict):
+                        for _f in (_info.get('formats') or []):
                             try:
-                                if _f_vis.get('vcodec') in (None, 'none'):
+                                if _f.get('vcodec') in (None, 'none'):
                                     continue
-                                if str(_f_vis.get('protocol') or '').lower() == 'mhtml':
+                                if str(_f.get('protocol') or '').lower() == 'mhtml':
                                     continue
-                                _w_vis = int(_f_vis.get('width') or 0)
-                                _h_vis = int(_f_vis.get('height') or 0)
-                                _res_vis = min(_w_vis, _h_vis) if (_w_vis and _h_vis) else max(_w_vis, _h_vis)
-                                if _res_vis:
-                                    _fmts_vis.append(f"{_f_vis.get('format_id')}:{_w_vis}x{_h_vis}")
-                                    _max_res_vis = max(_max_res_vis, _res_vis)
+                                _w = int(_f.get('width') or 0)
+                                _h = int(_f.get('height') or 0)
+                                _res = min(_w, _h) if (_w and _h) else max(_w, _h)
+                                if _res:
+                                    _fmts.append(f"{_f.get('format_id')}:{_w}x{_h}")
+                                    _max_res = max(_max_res, _res)
                             except Exception:
                                 pass
                     if _diag_dl:
-                        _diag_stage("download: visionos probe returned", f"formats={len((_info_vis or {}).get('formats') or []) if isinstance(_info_vis, dict) else 'n/a'} video_formats={','.join(_fmts_vis[:20]) or 'none'} max_res={_max_res_vis} need_res={_need_res}")
-                    if isinstance(_info_vis, dict) and _max_res_vis >= _need_res:
+                        _chosen = ""
+                        if isinstance(_info, dict):
+                            _req = _info.get('requested_formats') or []
+                            _chosen = "+".join(str(_r.get('format_id')) for _r in _req if isinstance(_r, dict)) or str(_info.get('format_id') or "")
+                        _diag_stage(f"download: {_label} probe returned", f"formats={len((_info or {}).get('formats') or []) if isinstance(_info, dict) else 'n/a'} video_formats={','.join(_fmts[:20]) or 'none'} max_res={_max_res} need_res={_need_res} chosen={_chosen or 'none'} title={str((_info or {}).get('title') or '')[:100] if isinstance(_info, dict) else ''}")
+                    if isinstance(_info, dict) and _max_res > 0:
+                        return (_label, _max_res, _opts, _info)
+                    return None
+                except Exception as _e_probe:
+                    _note_chain_error(_e_probe)
+                    if _diag_dl:
+                        _diag_stage(f"download: {_label} probe failed", f"{type(_e_probe).__name__}: {str(_e_probe)[:350]}")
+                    return None
+
+            def _run_attempts(_attempts):
+                for _attempt in _attempts:
+                    _cand = _probe_attempt(*_attempt)
+                    if not _cand:
+                        continue
+                    if _cand[1] >= _need_res:
+                        _result = _try_download(_cand)
+                        if _result:
+                            return _result
+                        _add_candidate(_cand)
+                    else:
                         if _diag_dl:
-                            _diag_stage("download: visionos download starting", f"max_res={_max_res_vis} need_res={_need_res} {_diag_memory_info()}")
-                        try:
-                            _info_dl_vis = _ydl_vis.process_ie_result(_info_vis, download=True)
-                        except AttributeError:
-                            _info_dl_vis = _ydl_vis.extract_info(_dl_url, download=True)
-                        _info_use_vis = _info_dl_vis if isinstance(_info_dl_vis, dict) else _info_vis
-                        _path_vis = _ydl_vis.prepare_filename(_info_use_vis)
-                        if not os.path.exists(_path_vis) and os.path.exists(os.path.splitext(_path_vis)[0] + ".mp4"):
-                            _path_vis = os.path.splitext(_path_vis)[0] + ".mp4"
-                        if os.path.exists(_path_vis) and os.path.getsize(_path_vis) > 1000:
-                            if os.path.getsize(_path_vis) > cap_bytes:
-                                os.remove(_path_vis)
-                                raise ValueError("FILE_TOO_LARGE")
-                            _w2_vis = int(_info_use_vis.get('width') or 0)
-                            _h2_vis = int(_info_use_vis.get('height') or 0)
-                            _actual_vis = min(_w2_vis, _h2_vis) if (_w2_vis and _h2_vis) else max(_w2_vis, _h2_vis)
-                            if _actual_vis >= 1080: _qual_vis = "1080p"
-                            elif _actual_vis >= 720: _qual_vis = "720p"
-                            elif _actual_vis >= 480: _qual_vis = "480p"
-                            elif _actual_vis >= 360: _qual_vis = "360p"
-                            elif _actual_vis >= 240: _qual_vis = "240p"
-                            else: _qual_vis = f"{_actual_vis}p" if _actual_vis else "visionos"
-                            if _diag_dl:
-                                _diag_stage("download: visionos download returned", f"path={os.path.basename(_path_vis)} quality={_qual_vis} size_mb={os.path.getsize(_path_vis)/(1024*1024):.1f} {_diag_memory_info()}")
-                            save_to_file_cache(url, "video", _path_vis)
-                            return [_path_vis], _qual_vis, f"{os.path.getsize(_path_vis)/(1024*1024):.1f}MB"
-                        if _diag_dl:
-                            _diag_stage("download: visionos produced no file", f"path={_path_vis}")
-                    elif _diag_dl:
-                        _diag_stage("download: visionos too low, falling through to Deno tiers", f"max_res={_max_res_vis} need_res={_need_res}")
-            except ValueError:
-                raise
-            except Exception as _e_vis:
-                if _diag_dl:
-                    _diag_stage("download: visionos attempt failed, falling through to Deno tiers", f"{type(_e_vis).__name__}: {str(_e_vis)[:350]}")
-            try:
-                import gc as _gc_vis
-                _gc_vis.collect()
+                            _diag_stage(f"download: {_cand[0]} candidate stored", f"max_res={_cand[1]} need_res={_need_res} candidates={','.join(f'{_c[0]}:{_c[1]}' for _c in _candidates) or 'none'}")
+                        _add_candidate(_cand)
+                return None
+
+            def _try_candidates():
+                for _cand in list(_candidates):
+                    if _cand[0] in _download_tried:
+                        continue
+                    if _diag_dl:
+                        _diag_stage("download: best candidate fallback starting", f"label={_cand[0]} max_res={_cand[1]} need_res={_need_res}")
+                    _result = _try_download(_cand)
+                    if _result:
+                        return _result
+                return None
+
+            def _memory_trim(_where):
                 try:
-                    import ctypes as _ct_vis
-                    _ct_vis.CDLL("libc.so.6").malloc_trim(0)
+                    import gc as _gc_chain
+                    _gc_chain.collect()
+                    try:
+                        import ctypes as _ct_chain
+                        _ct_chain.CDLL("libc.so.6").malloc_trim(0)
+                    except Exception:
+                        pass
+                    if _diag_dl:
+                        _diag_stage(f"download: memory trim {_where}", _diag_memory_info())
                 except Exception:
                     pass
-                if _diag_dl:
-                    _diag_stage("download: memory trim before Deno tiers", _diag_memory_info())
-            except Exception:
-                pass
+
+            _result = _run_attempts([("visionos", ["visionos"], False, "none", "warp")])
+            if _result:
+                return _result
+            _memory_trim("after visionos")
+            _qjs_path = _ensure_qjs()
+            if _diag_dl:
+                _diag_stage("download: quickjs chain ready" if _qjs_path else "download: quickjs unavailable, no-JS chain only", f"qjs={'yes' if _qjs_path else 'no'} ejs={'yes' if _ejs_ok else 'missing'} {_diag_memory_info()}")
+            _attempts = []
+            if _qjs_path:
+                _attempts += [
+                    ("web_embedded_qjs", ["web_embedded"], False, "quickjs", "warp"),
+                    ("tv_samsung_qjs", ["tv_samsung"], False, "quickjs", "warp"),
+                ]
+                if cookiefile:
+                    _attempts += [
+                        ("web_embedded_qjs_cookies", ["web_embedded"], True, "quickjs", "warp"),
+                        ("tv_samsung_qjs_cookies", ["tv_samsung"], True, "quickjs", "warp"),
+                    ]
+            _attempts += [
+                ("android_vr", ["android_vr"], False, "none", "warp"),
+                ("meta_clients", ["web_embedded", "tv", "android_vr"], True, "none", "warp"),
+            ]
+            _result = _run_attempts(_attempts)
+            if _result:
+                return _result
+            _result = _try_candidates()
+            if _result:
+                return _result
+            # WARP chain produced nothing downloadable: one direct pass with the
+            # same no-Deno clients (covers a dead wireproxy), never Deno.
+            _memory_trim("before direct chain")
+            _direct_attempts = []
+            if _qjs_path:
+                _direct_attempts += [
+                    ("direct_web_embedded_qjs_cookies", ["web_embedded"], True, "quickjs", "direct"),
+                    ("direct_tv_samsung_qjs", ["tv_samsung"], False, "quickjs", "direct"),
+                ]
+            else:
+                _direct_attempts += [
+                    ("direct_meta_clients", ["web_embedded", "tv", "android_vr"], True, "none", "direct"),
+                ]
+            _result = _run_attempts(_direct_attempts)
+            if _result:
+                return _result
+            _result = _try_candidates()
+            if _result:
+                return _result
+            if _diag_dl:
+                _diag_stage("download: no-Deno chain exhausted", f"candidates={','.join(f'{_c[0]}:{_c[1]}' for _c in _candidates) or 'none'} blocked={_yt_chain_blocked} too_big={_yt_chain_too_big} last_err={type(_yt_chain_err).__name__ if _yt_chain_err else 'none'}: {str(_yt_chain_err)[:250] if _yt_chain_err else ''} {_diag_memory_info()}")
+            if _diag_dl:
+                _diag_stage("download: lux fallback starting", "timeout=60s")
+            _lux_path = download_with_lux(url, output_dir, cap_bytes, cookiefile, timeout_sec=60)
+            if _diag_dl:
+                _diag_stage("download: lux fallback returned", f"path={'yes' if _lux_path else 'none'}")
+            if _lux_path:
+                return [_lux_path], "lux", f"{os.path.getsize(_lux_path)/(1024*1024):.1f}MB"
+            if _yt_chain_too_big and not _candidates:
+                raise ValueError("FILE_TOO_LARGE")
+            if _yt_chain_blocked:
+                raise ValueError("SITE_BLOCKED")
+            if not _candidates:
+                raise ValueError("YOUTUBE_NO_FORMATS")
+            if _yt_chain_too_big:
+                raise ValueError("FILE_TOO_LARGE")
+            if _yt_chain_err is not None:
+                raise _yt_chain_err
+            raise ValueError("YOUTUBE_NO_FORMATS")
         tiers = [
             ("1080p", "bv*[height<=1080]+ba/b[height<=1080]"),
             ("720p", "bv*[height<=720]+ba/b[height<=720]"),
@@ -6975,7 +7244,7 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     _diag_started = time.time()
     _diag_done = None
     _diag_watch_task = None
-    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG6)" if _diag_yt else "🔍 Checking link...")
+    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG7)" if _diag_yt else "🔍 Checking link...")
     if _diag_yt:
         _diag_begin(url, user_id, chat_id)
         _diag_done = asyncio.Event()
@@ -7204,7 +7473,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V97-DIAG6"
+BOT_VERSION = "V97-DIAG7"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
@@ -7451,6 +7720,7 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
     _progress_key = f"{user_id}_{int(time.time()*1000)}"
     _progress_task = asyncio.create_task(_poll_progress(bot, chat_id, status_msg, _progress_key, user_id))
     _diag_dl_active = bool(dl_type == 'video' and _diag_is_youtube(url))
+    _meta_presend = False
     _diag_dl_started = time.time()
     _diag_dl_done = None
     _diag_dl_watch_task = None
@@ -7476,6 +7746,15 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
         _diag_dl_watch_task = asyncio.create_task(_diag_watchdog(bot, chat_id, None, _diag_dl_started, _diag_dl_done, user_id=user_id, kind="download"))
         await _diag_send(bot, f"🧪 {_DIAG_VERSION} YouTube download started\nVideo: {_diag_video_id(url) or 'unknown'}\nURL: {url}\nQuality: {_pref or 'auto'}\nAutomatic stall reports will come here.")
         _diag_stage("download: awaiting engine thread", f"quality={_pref or 'auto'} timeout=420s")
+        # DIAG7: pre-send the metadata card before the engine starts. DIAG6 died
+        # inside the download, and send_meta_after only ran after success, so the
+        # user lost the card too. Pre-sending guarantees it; success paths skip
+        # the duplicate via _meta_presend.
+        if meta or _yt_meta_cache_get(url):
+            _meta_presend = bool(await send_meta_after(bot, chat_id, url, meta, user_id=user_id))
+            _diag_stage("download: metadata card pre-sent" if _meta_presend else "download: metadata card pre-send failed", f"title={str((meta or {}).get('title') or '')[:120]}")
+        else:
+            _diag_stage("download: no metadata to pre-send", "meta and cache empty")
     try:
         free_mb = shutil.disk_usage(".").free // (1024*1024)
         min_free = get_min_free_disk_mb()
@@ -7515,7 +7794,8 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
             await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
             deduct_credits(user_id, credit_cost, is_batch=False)
             await bot.send_message(chat_id=chat_id, text=t["download_success"], reply_markup=kb)
-            await send_meta_after(bot, chat_id, url, meta, user_id=user_id)
+            if not _meta_presend:
+                await send_meta_after(bot, chat_id, url, meta, user_id=user_id)
             await _diag_finish_download(f"carousel ok res={res} size={size}")
             return True
         # =============================================
@@ -7575,7 +7855,8 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
         deduct_credits(user_id, credit_cost, is_batch=False)
         
         await bot.send_message(chat_id=chat_id, text=t["download_success"], reply_markup=kb)
-        await send_meta_after(bot, chat_id, url, meta, user_id=user_id)
+        if not _meta_presend:
+            await send_meta_after(bot, chat_id, url, meta, user_id=user_id)
         await _diag_finish_download(f"ok res={res} size={size}")
         return True
     except Exception as e:
@@ -7622,6 +7903,8 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
         except: pass
         try: await bot.send_message(chat_id=chat_id, text="\U0001F447 Send another link \U0001F517", reply_markup=kb)
         except: pass
+        if _diag_dl_active and not _meta_presend:
+            await send_meta_after(bot, chat_id, url, meta, user_id=user_id)
         return False
 
 
@@ -8518,7 +8801,7 @@ async def on_telegram_error(update, context):
             _conflict_warned["ts"] = now
             logger.error(f"TELEGRAM CONFLICT: duplicate instance polling: {err}")
             try:
-                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG6). Then restart this one.")
+                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG7). Then restart this one.")
             except Exception: pass
             await _diag_report(context.bot, "telegram polling conflict / duplicate instance", chat_id=ADMIN_ID)
         return
@@ -8573,7 +8856,7 @@ def run_telegram_bot():
         asyncio.create_task(state_sync_loop())
         await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         asyncio.create_task(_diag_startup_report(app.bot))
-        print(f"Bot started! V97-DIAG6 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
+        print(f"Bot started! V97-DIAG7 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
         await asyncio.Event().wait()
     loop.run_until_complete(start_bot())
 
