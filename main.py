@@ -1,4 +1,20 @@
 # ============================================================
+# BOT V97-DIAG12-FIX11 - DIAG11 + never error when a cached copy exists.
+# Evidence: same Short, restored cache holds 720p, user picked 1080p, old entry
+# has no yt_max_res note so the hunt ran, every client returned no formats,
+# chain raised YOUTUBE_NO_FORMATS, and the error path sent the metadata card
+# alone with no video.
+# Fix (YouTube video only): (1) if the chain finds no candidate at all, retry
+# visionos on WARP once, then visionos and android_vr direct, before lux.
+# (2) If the fresh download still fails and cache holds any quality of this
+# video, send that cached video, then metadata after it, and write a
+# yt_max_res note that expires in about a day so repeat requests send cache
+# fast instead of failing again. (3) Metadata is no longer sent alone on a
+# failed download with no video; the held card is cleared instead.
+# Other platforms, metadata card content/order after a sent video, quality
+# choice, WARP and cookies unchanged.
+# ============================================================
+# ============================================================
 # BOT V97-DIAG11-FIX10 - DIAG10 + YouTube cache actually hits on repeat links.
 # Why cache looked broken: directional cache ignores cached 720p when 1080p is
 # requested, so every repeat 1080p request re-hunted and landed on 720p again.
@@ -222,7 +238,7 @@ logger = logging.getLogger(__name__)
 # ===== V97-DIAG1: Telegram diagnostics (YouTube checking only) =====
 import collections as _diag_collections
 import socket as _diag_socket
-_DIAG_VERSION = "V97-DIAG11"
+_DIAG_VERSION = "V97-DIAG12"
 _DIAG_BOOT_TIME = time.time()
 _DIAG_LOG = _diag_collections.deque(maxlen=250)
 _DIAG_LOCK = threading.Lock()
@@ -5831,6 +5847,22 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                 return _result
             if _diag_dl:
                 _diag_stage("download: no-Deno chain exhausted", f"candidates={','.join(f'{_c[0]}:{_c[1]}' for _c in _candidates) or 'none'} blocked={_yt_chain_blocked} too_big={_yt_chain_too_big} last_err={type(_yt_chain_err).__name__ if _yt_chain_err else 'none'}: {str(_yt_chain_err)[:250] if _yt_chain_err else ''} {_diag_memory_info()}")
+            if not _candidates:
+                # DIAG12: every client returned no formats. visionos direct was
+                # never tried (direct chain was QuickJS/meta only), and a WARP
+                # visionos miss can be transient. One last no-JS round.
+                if _diag_dl:
+                    _diag_stage("download: no candidate, visionos retry round", f"need_res={_need_res} chain_elapsed={time.time() - _yt_chain_started:.1f}s")
+                _result = _run_attempts([
+                    ("visionos_retry", ["visionos"], False, "none", "warp"),
+                    ("direct_visionos", ["visionos"], False, "none", "direct"),
+                    ("direct_android_vr", ["android_vr"], False, "none", "direct"),
+                ])
+                if _result:
+                    return _result
+                _result = _try_candidates()
+                if _result:
+                    return _result
             if _diag_dl:
                 _diag_stage("download: lux fallback starting", "timeout=60s")
             _lux_path = download_with_lux(url, output_dir, cap_bytes, cookiefile, timeout_sec=60)
@@ -7508,7 +7540,7 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     _diag_started = time.time()
     _diag_done = None
     _diag_watch_task = None
-    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG11)" if _diag_yt else "🔍 Checking link...")
+    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG12)" if _diag_yt else "🔍 Checking link...")
     if _diag_yt:
         _diag_begin(url, user_id, chat_id)
         _diag_done = asyncio.Event()
@@ -7746,7 +7778,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V97-DIAG11"
+BOT_VERSION = "V97-DIAG12"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
@@ -8183,6 +8215,61 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
         await _diag_finish_download(f"ok res={res} size={size}")
         return True
     except Exception as e:
+        # DIAG12: fresh hunt failed but cache may hold a lower quality of this
+        # same YouTube video (e.g. restored 720p, user asked 1080p, hunt found
+        # no formats). Send the cached video, metadata after it, instead of an
+        # error plus metadata alone.
+        if _diag_dl_active and not quiet_first_fail:
+            try:
+                _fb_cache = load_json_file(CACHE_FILE)
+                _fb_entry = _fb_cache.get(ckey) if isinstance(_fb_cache, dict) else None
+                _fb_qualities = (_fb_entry or {}).get("qualities") or {}
+                _fb_q = next((q for q in ["1080p", "720p", "480p", "360p", "240p", "worst"] if q in _fb_qualities), None)
+                if _fb_q:
+                    _fb_cached = _fb_qualities.get(_fb_q) or {}
+                    _fb_kb = get_main_keyboard(get_lang(user_id), user_id == ADMIN_ID)
+                    _fb_sent = None
+                    if _fb_cached.get("file_id"):
+                        try:
+                            _fb_sent = await bot.send_video(chat_id=chat_id, video=_fb_cached.get("file_id"), caption=t["cached_instant_video"].format(f"[{_fb_q}]", _fb_cached.get("size", ""), ckey), reply_markup=_fb_kb)
+                        except Exception as _fb_send_e:
+                            logger.error(f"DIAG12 cache fallback send fail {ckey} {_fb_q}: {_fb_send_e}")
+                    if not _fb_sent and _fb_cached.get("vault_msg_id"):
+                        _fb_sent = await bot.forward_message(chat_id=chat_id, from_chat_id=VIDEO_VAULT_ID, message_id=_fb_cached.get("vault_msg_id"))
+                    if _fb_sent:
+                        _diag_stage("download: hunt failed, cached video sent", f"cached={_fb_q} wanted={_pref or 'auto'} err={type(e).__name__}: {str(e)[:200]}")
+                        _meta_sent = bool(await send_meta_after(bot, chat_id, url, meta, user_id=user_id))
+                        if _meta_sent:
+                            _pending_meta_card_clear(_meta_pending_key)
+                        _diag_stage("download: metadata card sent after video" if _meta_sent else "download: metadata card after video failed", f"title={str((meta or {}).get('title') or '')[:120]}")
+                        _fb_warn = await bot.send_message(chat_id=chat_id, text=t["auto_delete_9m"], reply_markup=_fb_kb)
+                        asyncio.create_task(schedule_deletion(bot, chat_id, [_fb_sent.message_id, _fb_warn.message_id], 540))
+                        try:
+                            if _quality_height(_fb_q) < _quality_height(_pref):
+                                # Note expires in about a day: hunt failure is not
+                                # proof of the top quality, but repeat requests
+                                # should send cache fast, not fail again today.
+                                _fb_entry["yt_max_res"] = _quality_height(_fb_q)
+                                _fb_entry["yt_max_res_at"] = time.time() - 6 * 86400
+                            if meta:
+                                _fb_entry["meta"] = json.loads(json.dumps(meta, default=str))
+                                _fb_entry["meta_at"] = time.time()
+                            _fb_entry["hits"] = _fb_entry.get("hits", 0) + 1
+                            save_json_file(CACHE_FILE, _fb_cache)
+                        except Exception:
+                            pass
+                        try:
+                            _progress_task.cancel()
+                            _PROGRESS_STATE.pop(_progress_key, None)
+                        except Exception:
+                            pass
+                        try: await bot.delete_message(chat_id=chat_id, message_id=status_msg.message_id)
+                        except Exception: pass
+                        deduct_credits(user_id, credit_cost, is_batch=False)
+                        await _diag_finish_download(f"ok cache fallback res={_fb_q} after {type(e).__name__}")
+                        return True
+            except Exception as _fb_e:
+                logger.error(f"DIAG12 cache fallback failed {ckey}: {_fb_e}")
         try:
             await _diag_finish_download(f"error {type(e).__name__}: {str(e)[:300]}")
         except Exception:
@@ -8227,9 +8314,9 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
         try: await bot.send_message(chat_id=chat_id, text="\U0001F447 Send another link \U0001F517", reply_markup=kb)
         except: pass
         if _diag_dl_active and not _meta_sent:
-            _meta_sent = bool(await send_meta_after(bot, chat_id, url, meta, user_id=user_id))
-            if _meta_sent:
-                _pending_meta_card_clear(_meta_pending_key)
+            # DIAG12: no video was sent, so metadata must not go out alone.
+            # Clear the held card so a restart does not flush it stray.
+            _pending_meta_card_clear(_meta_pending_key)
         return False
 
 
@@ -9126,7 +9213,7 @@ async def on_telegram_error(update, context):
             _conflict_warned["ts"] = now
             logger.error(f"TELEGRAM CONFLICT: duplicate instance polling: {err}")
             try:
-                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG11). Then restart this one.")
+                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG12). Then restart this one.")
             except Exception: pass
             await _diag_report(context.bot, "telegram polling conflict / duplicate instance", chat_id=ADMIN_ID)
         return
@@ -9182,7 +9269,7 @@ def run_telegram_bot():
         asyncio.create_task(_flush_pending_meta_cards(app.bot))
         await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         asyncio.create_task(_diag_startup_report(app.bot))
-        print(f"Bot started! V97-DIAG11 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
+        print(f"Bot started! V97-DIAG12 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
         await asyncio.Event().wait()
     loop.run_until_complete(start_bot())
 
