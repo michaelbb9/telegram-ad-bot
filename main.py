@@ -1,4 +1,16 @@
 # ============================================================
+# BOT V97-DIAG4-FIX3 - DIAG3 + YouTube video download stall fix/diagnostics only.
+# DIAG3 evidence: checking finished meta ok in 31.5s, formats=4, WARP warp=on.
+# Then download stuck at Fetching your video with no progress edit, so no progress hook had fired.
+# Download path problems targeted: main YouTube video tiers had no socket_timeout/retries bound,
+# non-format extraction errors repeated through quality tiers, po_token=["auto"] was not the
+# documented fetch_pot policy, and there were no Telegram stage reports after Fetching.
+# Fix: YouTube video download diagnostics/watchdog, memory split (anon/file/events/top processes),
+# socket_timeout=20 retries=1 extractor_retries=1 fragment_retries=3 on WARP/direct/per-client
+# video attempts, fetch_pot=["auto"], tier repetition only for requested-format misses, Lux 60s for YouTube.
+# Metadata card/checking, other downloaders, quality order, WARP, and cookies are unchanged.
+# ============================================================
+# ============================================================
 # BOT V97-DIAG3-FIX2 - DIAG2 + YouTube metadata memory fix only.
 # Evidence from DIAG2: WARP warp=on, metadata extract_info started at cgroup 373MB/512MB,
 # 15s report 421MB/512MB, 30s report 512MB/512MB, then bot restarted and WARP files were wiped.
@@ -110,13 +122,14 @@ logger = logging.getLogger(__name__)
 # ===== V97-DIAG1: Telegram diagnostics (YouTube checking only) =====
 import collections as _diag_collections
 import socket as _diag_socket
-_DIAG_VERSION = "V97-DIAG3"
+_DIAG_VERSION = "V97-DIAG4"
 _DIAG_BOOT_TIME = time.time()
 _DIAG_LOG = _diag_collections.deque(maxlen=250)
 _DIAG_LOCK = threading.Lock()
-_DIAG_STATE = {"active": False, "url": "", "video_id": "", "started": 0.0, "duration": 0.0,
+_DIAG_STATE = {"active": False, "kind": "idle", "url": "", "video_id": "", "started": 0.0, "duration": 0.0,
                "stage": "idle", "detail": "", "history": [], "user_id": None, "chat_id": None,
                "result": "not run yet"}
+_DIAG_PROGRESS_SEEN = set()
 _DIAG_WATCH_THRESHOLDS = (15, 30, 45, 90, 180, 300, 600)
 
 class _DiagLogHandler(logging.Handler):
@@ -180,13 +193,15 @@ def _diag_stage(stage, detail=""):
     except Exception:
         pass
 
-def _diag_begin(url, user_id, chat_id):
+def _diag_begin(url, user_id, chat_id, kind="checking"):
     try:
+        _kind = str(kind or "checking")
         with _DIAG_LOCK:
-            _DIAG_STATE.update({"active": True, "url": str(url or ""), "video_id": _diag_video_id(url),
-                                "started": time.time(), "duration": 0.0, "stage": "checking started",
-                                "detail": "", "history": ["+0.0s checking started"],
+            _DIAG_STATE.update({"active": True, "kind": _kind, "url": str(url or ""), "video_id": _diag_video_id(url),
+                                "started": time.time(), "duration": 0.0, "stage": f"{_kind} started",
+                                "detail": "", "history": [f"+0.0s {_kind} started"],
                                 "user_id": user_id, "chat_id": chat_id, "result": "running"})
+            _DIAG_PROGRESS_SEEN.clear()
     except Exception:
         pass
 
@@ -195,10 +210,11 @@ def _diag_end(result):
         with _DIAG_LOCK:
             _started = float(_DIAG_STATE.get("started") or 0)
             _DIAG_STATE["duration"] = max(0.0, time.time() - _started) if _started else 0.0
+            _kind = str(_DIAG_STATE.get("kind") or "checking")
             _DIAG_STATE["active"] = False
-            _DIAG_STATE["stage"] = "checking finished"
+            _DIAG_STATE["stage"] = f"{_kind} finished"
             _DIAG_STATE["result"] = str(result or "")
-            _DIAG_STATE["history"] = (list(_DIAG_STATE.get("history") or []) + [f"+{_DIAG_STATE['duration']:.1f}s checking finished | {result}"])[-80:]
+            _DIAG_STATE["history"] = (list(_DIAG_STATE.get("history") or []) + [f"+{_DIAG_STATE['duration']:.1f}s {_kind} finished | {result}"])[-80:]
     except Exception:
         pass
 
@@ -240,6 +256,70 @@ def _diag_proxy_socket():
         return f"closed/error {type(e).__name__}: {e}"
 
 
+def _diag_cgroup_stat_info():
+    try:
+        _vals = {}
+        for _path in ("/sys/fs/cgroup/memory.stat", "/sys/fs/cgroup/memory/memory.stat"):
+            if os.path.exists(_path):
+                with open(_path, "r", errors="ignore") as _f:
+                    for _line in _f:
+                        _p = _line.split()
+                        if len(_p) >= 2:
+                            _vals[_p[0]] = _p[1]
+                break
+        def _mb(_k):
+            try:
+                return f"{int(_vals.get(_k) or 0) / (1024 * 1024):.0f}MB"
+            except Exception:
+                return "?"
+        _parts = []
+        for _k in ("anon", "file", "inactive_file", "shmem", "kernel"):
+            if _k in _vals:
+                _parts.append(f"{_k}={_mb(_k)}")
+        try:
+            if os.path.exists("/sys/fs/cgroup/memory.events"):
+                _ev = {}
+                with open("/sys/fs/cgroup/memory.events", "r", errors="ignore") as _f:
+                    for _line in _f:
+                        _p = _line.split()
+                        if len(_p) >= 2:
+                            _ev[_p[0]] = _p[1]
+                _parts.append(f"events low={_ev.get('low','?')} high={_ev.get('high','?')} max={_ev.get('max','?')} oom={_ev.get('oom','?')} oom_kill={_ev.get('oom_kill','?')}")
+        except Exception:
+            pass
+        return " ".join(_parts)
+    except Exception:
+        return ""
+
+def _diag_top_processes():
+    try:
+        _rows = []
+        for _name in os.listdir("/proc"):
+            if not _name.isdigit():
+                continue
+            try:
+                _rss = 0
+                _comm = ""
+                with open(f"/proc/{_name}/status", "r", errors="ignore") as _f:
+                    for _line in _f:
+                        if _line.startswith("VmRSS:"):
+                            _rss = int(_line.split()[1])
+                        elif _line.startswith("Name:"):
+                            _comm = _line.split(":", 1)[1].strip()
+                if _rss:
+                    try:
+                        _cmd = open(f"/proc/{_name}/cmdline", "rb").read().replace(b"\x00", b" ").decode(errors="ignore").strip()
+                        _cmd = os.path.basename(_cmd.split()[0]) if _cmd else _comm
+                    except Exception:
+                        _cmd = _comm
+                    _rows.append((_rss, _name, _cmd or _comm or "?"))
+            except Exception:
+                pass
+        _rows.sort(reverse=True)
+        return "; ".join(f"{_cmd} pid={_pid} {_rss // 1024}MB" for _rss, _pid, _cmd in _rows[:5]) or "unknown"
+    except Exception as e:
+        return f"error {type(e).__name__}"
+
 def _diag_memory_info():
     try:
         _parts = []
@@ -272,6 +352,12 @@ def _diag_memory_info():
                     break
             except Exception:
                 pass
+        try:
+            _stat = _diag_cgroup_stat_info()
+            if _stat:
+                _parts.append(_stat)
+        except Exception:
+            pass
         try:
             _parts.append("load=" + ",".join(f"{_x:.2f}" for _x in os.getloadavg()))
         except Exception:
@@ -313,7 +399,7 @@ def _diag_snapshot(reason=""):
             f"Process: pid={os.getpid()} threads={threading.active_count()} uptime={_now - _DIAG_BOOT_TIME:.0f}s host={_diag_socket.gethostname()}",
             f"Render: service={os.getenv('RENDER_SERVICE_NAME') or 'unknown'} instance={os.getenv('RENDER_INSTANCE_ID') or 'unknown'}",
             f"Memory: {_diag_memory_info()}",
-            f"Checking: active={bool(_state.get('active'))} elapsed={_elapsed:.1f}s result={_state.get('result')}",
+            f"{str(_state.get('kind') or 'checking').title()}: active={bool(_state.get('active'))} elapsed={_elapsed:.1f}s result={_state.get('result')}",
             f"Stage: {_state.get('stage')}",
         ]
         if _state.get("detail"):
@@ -328,18 +414,19 @@ def _diag_snapshot(reason=""):
             f"WARP proxy: {_diag_proxy_kind()} socket={_diag_proxy_socket()} proc={_proc_txt}",
             f"WARP files: wgcf={_diag_file_info(os.path.join(_base_dir, '.warp', 'bin', 'wgcf'))}; wireproxy={_diag_file_info(os.path.join(_base_dir, '.warp', 'bin', 'wireproxy'))}; conf={_diag_file_info(os.path.join(_base_dir, '.warp', 'bin', 'wireproxy.conf'))}",
             f"Disk free: {_free_mb}MB downloads={globals().get('active_downloads', 'unknown')} queue={_queue_txt}",
+            f"Processes: {_diag_top_processes()}",
             f"MTProto env: API_ID_set={bool(globals().get('API_ID'))} API_HASH_set={bool(globals().get('API_HASH'))}",
             "",
             "Stage history:",
         ]
-        _lines += (_history[-30:] or ["none"])
-        _keys = ("[diag]", "warp", "deno", "youtube", "yt-dlp", "metadata", "get_social_metadata",
+        _lines += (_history[-35:] or ["none"])
+        _keys = ("[diag]", "warp", "deno", "youtube", "yt-dlp", "metadata", "download", "get_social_metadata",
                  "fetch_url_metadata", "conflict", "error", "warning", "traceback", "bot started")
         _picked = [_m for _ts, _m in _logs if any(_k in _m.lower() for _k in _keys)]
         if not _picked:
             _picked = [_m for _ts, _m in _logs[-20:]]
         _lines += ["", "Recent relevant logs:"]
-        _lines += [str(_m)[:240] for _m in _picked[-35:]] or ["none captured yet"]
+        _lines += [str(_m)[:220] for _m in _picked[-25:]] or ["none captured yet"]
         return _diag_mask("\n".join(_lines))[:3900]
     except Exception:
         return _diag_mask(f"🧪 YouTube diagnostics {_DIAG_VERSION}\nSnapshot failed:\n" + traceback.format_exc()[-1800:])[:3900]
@@ -367,7 +454,7 @@ async def _diag_report(bot, reason, chat_id=None):
         _text = _diag_snapshot(reason)
     return await _diag_send(bot, _text, chat_id=chat_id)
 
-async def _diag_watchdog(bot, chat_id, status_msg, started, done_event, user_id=None):
+async def _diag_watchdog(bot, chat_id, status_msg, started, done_event, user_id=None, kind="checking"):
     _sent = set()
     _last_edit = 0.0
     try:
@@ -375,7 +462,7 @@ async def _diag_watchdog(bot, chat_id, status_msg, started, done_event, user_id=
             _elapsed = time.time() - started
             if _elapsed > 660:
                 break
-            if status_msg is not None and _elapsed >= 15 and time.time() - _last_edit >= 15:
+            if kind == "checking" and status_msg is not None and _elapsed >= 15 and time.time() - _last_edit >= 15:
                 _last_edit = time.time()
                 try:
                     with _DIAG_LOCK:
@@ -389,7 +476,7 @@ async def _diag_watchdog(bot, chat_id, status_msg, started, done_event, user_id=
             for _th in _DIAG_WATCH_THRESHOLDS:
                 if _elapsed >= _th and _th not in _sent:
                     _sent.add(_th)
-                    await _diag_report(bot, f"YouTube checking still running after {_th}s", chat_id=globals().get("ADMIN_ID"))
+                    await _diag_report(bot, f"YouTube {kind} still running after {_th}s", chat_id=globals().get("ADMIN_ID"))
             try:
                 await asyncio.wait_for(done_event.wait(), timeout=1)
             except Exception:
@@ -568,11 +655,11 @@ def _yt_ydl_opts_for_youtube(base_opts=None, _diag_label=None):
     # po_token: AUTO only (not wpc/bgutil) - wpc/bgutil missing is what asserted in V51.
     # impersonate: STILL OFF - impersonate=chrome + curl_cffi is what asserted with empty message.
     o.update({
-        "extractor_args": {"youtube": {"player_client": ["web_embedded", "tv", "android_vr", "web", "mweb", "ios", "android"], "po_token": ["auto"]}},
+        "extractor_args": {"youtube": {"player_client": ["web_embedded", "tv", "android_vr", "web", "mweb", "ios", "android"], "fetch_pot": ["auto"]}},
         "quiet": True, "no_warnings": True,
     })
     # V51: WARP proxy for yt-dlp (if available) - fixes datacenter IP block
-    _diag_stage("youtube opts: resolving proxy", _diag_label or "clients=web_embedded,tv,android_vr,web,mweb,ios,android po_token=auto")
+    _diag_stage("youtube opts: resolving proxy", _diag_label or "clients=web_embedded,tv,android_vr,web,mweb,ios,android fetch_pot=auto")
     try:
         _proxy = _yt_proxy()
         if _proxy:
@@ -2311,11 +2398,21 @@ def make_progress_hook(user_id, download_key):
         try:
             normal_text, admin_text = _progress_texts(d, user_id)
             if d.get("status") == "downloading":
+                try:
+                    if download_key not in _DIAG_PROGRESS_SEEN:
+                        _DIAG_PROGRESS_SEEN.add(download_key)
+                        _diag_stage("download: progress hook downloading", f"pct={d.get('_percent_str')} speed={d.get('_speed_str')} total={d.get('_total_bytes_str') or d.get('_total_bytes_estimate_str')} file={os.path.basename(str(d.get('filename') or ''))}")
+                except Exception:
+                    pass
                 _PROGRESS_STATE[download_key] = {
                     "user_id": int(user_id), "normal": normal_text, "admin": admin_text,
                     "status": "downloading", "updated": time.time(),
                 }
             elif d.get("status") == "finished":
+                try:
+                    _diag_stage("download: progress hook finished", f"file={os.path.basename(str(d.get('filename') or ''))} downloaded={d.get('downloaded_bytes')}")
+                except Exception:
+                    pass
                 done = "✅ Download Complete, preparing your file..."
                 _PROGRESS_STATE[download_key] = {
                     "user_id": int(user_id), "normal": done,
@@ -4822,7 +4919,7 @@ async def send_cached_carousel(bot, chat_id, entry, ckey):
 # ======================== END PASTE ==================================
 
 
-def download_with_lux(url, output_dir, cap_bytes, cookiefile=None):
+def download_with_lux(url, output_dir, cap_bytes, cookiefile=None, timeout_sec=240):
     """Run the optional Lux binary as a last-resort video downloader."""
     lux_bin = os.getenv(
         "LUX_BIN",
@@ -4843,7 +4940,7 @@ def download_with_lux(url, output_dir, cap_bytes, cookiefile=None):
     command.append(url)
 
     try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=240)
+        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout_sec)
         candidates = []
         for root, _, names in os.walk(folder):
             for name in names:
@@ -4906,8 +5003,11 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
     elif os.path.exists("cookies.txt"): cookiefile = "cookies.txt"
     # V76: YouTube ONLY gets V51 opts (web_embedded + WARP). TikTok/FB/IG get V35 exact opts (PROXY_URL=None = DIRECT, no impersonate, no extractor_args).
     _is_yt76 = ('youtube.com' in url.lower() or 'youtu.be' in url.lower())
+    _diag_dl = bool(_is_yt76 and download_type == 'video')
+    if _diag_dl:
+        _diag_stage("download: engine started", f"type={download_type} quality={preferred_quality or 'auto'} cap_mb={cap_mb} skip_file_cache={_skip_file_cache} {_diag_memory_info()}")
     if _is_yt76:
-        ydl_opts = _yt_ydl_opts_for_youtube({'http_headers': http_headers})
+        ydl_opts = _yt_ydl_opts_for_youtube({'http_headers': http_headers}, _diag_label="download clients=web_embedded,tv,android_vr,web,mweb,ios,android fetch_pot=auto" if _diag_dl else None)
     else:
         ydl_opts = {'quiet': True, 'no_warnings': True, 'http_headers': http_headers, 'proxy': PROXY_URL}
     # PART 1: clean progress (users) / debug log (admin) — hook records, poller edits Telegram message
@@ -4917,7 +5017,11 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
 
     # ===== EDIT A: carousel branch (no cookies passed here) =====
     if download_type in ('video', 'images'):
+        if _diag_dl:
+            _diag_stage("download: carousel check starting", "YouTube single video should return no carousel")
         car = download_carousel(url, output_dir, cap_bytes, http_headers)
+        if _diag_dl:
+            _diag_stage("download: carousel check returned", f"files={len(car or [])}")
         if car:
             total = sum(os.path.getsize(p) for p in car)
             return car, "carousel", f"{total/(1024*1024):.1f}MB"
@@ -5055,6 +5159,12 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
         # V88: YouTube's bot-check is non-deterministic - gate EVERY fallback on the
         # whole set, never on one string, or fallbacks desync and the raw error escapes.
         _NO_FMT = ("requested format", "player response", "failed to extract", "no video formats", "unable to download")
+        if _is_yt76:
+            # DIAG4-FIX3: bound each YouTube video attempt. Without this, one extraction
+            # can sit through yt-dlp default retries with no progress hook and no stage report.
+            ydl_opts.update({'socket_timeout': 20, 'retries': 1, 'extractor_retries': 1, 'fragment_retries': 3})
+            if _diag_dl:
+                _diag_stage("download: video opts ready", f"proxy={'yes' if ydl_opts.get('proxy') else 'no'} cookies={'yes' if ydl_opts.get('cookiefile') else 'no'} socket_timeout=20 retries=1 extractor_retries=1 fragment_retries=3")
         tiers = [
             ("1080p", "bv*[height<=1080]+ba/b[height<=1080]"),
             ("720p", "bv*[height<=720]+ba/b[height<=720]"),
@@ -5074,6 +5184,8 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
         
         for qual_name, fmt in tiers:
             try:
+                if _diag_dl:
+                    _diag_stage("download: tier attempt starting", f"tier={qual_name} format={fmt} {_diag_memory_info()}")
                 opts = dict(ydl_opts)
                 opts.update({'format': fmt, 'outtmpl': os.path.join(output_dir, f'%(id)s_{qual_name}.%(ext)s'), 'merge_output_format': 'mp4', 'ffmpeg_location': ffmpeg_path, 'max_filesize': cap_bytes})
                 if qual_name != "worst":
@@ -5081,6 +5193,8 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                     opts.update({'format': 'bv*+ba/b', 'format_sort': [f"res:{qual_name[:-1]}"]})
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(_dl_url, download=True)
+                    if _diag_dl:
+                        _diag_stage("download: tier extract_info returned", f"tier={qual_name} formats={len(info.get('formats') or []) if isinstance(info, dict) else 'n/a'} chosen={info.get('format_id') if isinstance(info, dict) else ''} {info.get('width') if isinstance(info, dict) else ''}x{info.get('height') if isinstance(info, dict) else ''}")
                     try:
                         vf = [f for f in (info.get('formats') or []) if f.get('vcodec') not in (None, 'none') and f.get('height')]
                         sizes = sorted({f.get('height') for f in vf})
@@ -5107,6 +5221,8 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                     last_err = RuntimeError("yt-dlp produced no output file")
             except Exception as e:
                 last_err = e
+                if _diag_dl:
+                    _diag_stage("download: tier attempt failed", f"tier={qual_name} {type(e).__name__}: {str(e)[:350]}")
                 # V15: block has many wordings - check lowercased. V11 only caught exact "not a bot / 429".
                 msg = str(e).lower()
                 if ("not a bot" in msg or "sign in to confirm" in msg or "429" in msg or "403" in msg or "forbidden" in msg or "failed to extract" in msg or "player response" in msg or "no video formats" in msg or "unable to download" in msg):
@@ -5117,12 +5233,20 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                     continue
                 if "unsupported url" in msg:
                     break
+                if _is_yt76:
+                    # DIAG4-FIX3: lower tiers repeat the same extraction. Only a requested-format
+                    # miss can be fixed by another tier; network/Deno/player errors go to fallbacks.
+                    if _diag_dl:
+                        _diag_stage("download: tiers stopped after non-format error", f"tier={qual_name}")
+                    break
                 continue
 
         # V78 YouTube BEST fallback: if tiers failed with "Requested format is not available", try plain 'best' (no height, no bv*+ba) with WARP opts.
         # 'best' is the most permissive format - it succeeds when bv*+ba finds nothing (e.g. only combined mp4 exists).
         if _is_yt76 and not too_big and last_err is not None and any(s in str(last_err).lower() for s in _NO_FMT):
             try:
+                if _diag_dl:
+                    _diag_stage("download: best fallback starting", f"last_err={str(last_err)[:220]}")
                 _o_best = dict(ydl_opts); _o_best.update({'format': 'best', 'outtmpl': os.path.join(output_dir, '%(id)s_best.%(ext)s'), 'merge_output_format': 'mp4', 'ffmpeg_location': ffmpeg_path, 'max_filesize': cap_bytes})
                 with yt_dlp.YoutubeDL(_o_best) as _ydlb:
                     _infob = _ydlb.extract_info(url, download=True)
@@ -5133,15 +5257,21 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                         return [_pb], 'best', f"{os.path.getsize(_pb)/(1024*1024):.1f}MB"
             except Exception as _eb:
                 last_err = _eb
+                if _diag_dl:
+                    _diag_stage("download: best fallback failed", f"{type(_eb).__name__}: {str(_eb)[:350]}")
         # V76 YouTube DIRECT fallback: if WARP/web_embedded tiers failed (e.g. wireproxy dead, or empty AssertionError from yt-dlp options),
         # retry once with V35 plain opts (DIRECT, no WARP, no web_embedded, no impersonate). This is what stops WARP from killing YouTube.
         if _is_yt76 and not too_big and last_err is not None:
             try:
-                _plain76 = {'quiet': True, 'no_warnings': True, 'http_headers': http_headers}
+                if _diag_dl:
+                    _diag_stage("download: direct fallback starting", f"last_err={str(last_err)[:220]}")
+                _plain76 = {'quiet': True, 'no_warnings': True, 'http_headers': http_headers, 'socket_timeout': 20, 'retries': 1, 'extractor_retries': 1, 'fragment_retries': 3}
                 if cookiefile: _plain76['cookiefile'] = cookiefile
                 if user_id is not None and progress_key: _plain76['progress_hooks'] = [make_progress_hook(user_id, progress_key)]
                 for _q2, _f2 in [('best', 'best'), ('720p', 'bv*[height<=720]+ba/b[height<=720]'), ('360p', 'bv*[height<=360]+ba/b[height<=360]'), ('worst', 'worst')]:
                     try:
+                        if _diag_dl:
+                            _diag_stage("download: direct attempt starting", f"quality={_q2} format={_f2}")
                         _o2 = dict(_plain76); _o2.update({'format': _f2, 'outtmpl': os.path.join(output_dir, f'%(id)s_direct_{_q2}.%(ext)s'), 'merge_output_format': 'mp4', 'ffmpeg_location': ffmpeg_path, 'max_filesize': cap_bytes})
                         with yt_dlp.YoutubeDL(_o2) as _ydl2:
                             _info2 = _ydl2.extract_info(url, download=True)
@@ -5152,16 +5282,20 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                                 return [_p2], 'direct', f"{os.path.getsize(_p2)/(1024*1024):.1f}MB"
                     except Exception as _e2:
                         last_err = _e2
+                        if _diag_dl:
+                            _diag_stage("download: direct attempt failed", f"quality={_q2} {type(_e2).__name__}: {str(_e2)[:350]}")
                         continue
             except Exception: pass
         # V87: per-client fallback - one client per YoutubeDL call forces each
         # client to be tried fully. V88: gated on the whole _NO_FMT set.
         if _is_yt76 and not too_big and last_err is not None and any(s in str(last_err).lower() for s in _NO_FMT):
             for _client in ["web_embedded", "tv", "android_vr", "web", "mweb", "ios", "android"]:
-                for _base_c in [_yt_ydl_opts_for_youtube({'http_headers': http_headers, 'socket_timeout': 30}), {'quiet': True, 'no_warnings': True, 'http_headers': http_headers, 'socket_timeout': 30}]:
+                for _route_c, _base_c in [("warp", _yt_ydl_opts_for_youtube({'http_headers': http_headers, 'socket_timeout': 20, 'retries': 1, 'extractor_retries': 1, 'fragment_retries': 3}, _diag_label=f"download per-client {_client} warp fetch_pot=auto")), ("direct", {'quiet': True, 'no_warnings': True, 'http_headers': http_headers, 'socket_timeout': 20, 'retries': 1, 'extractor_retries': 1, 'fragment_retries': 3})]:
                     try:
+                        if _diag_dl:
+                            _diag_stage("download: per-client attempt starting", f"client={_client} route={_route_c}")
                         _o_c = dict(_base_c)
-                        _o_c.update({"extractor_args": {"youtube": {"player_client": [_client], "po_token": ["auto"]}}})
+                        _o_c.update({"extractor_args": {"youtube": {"player_client": [_client], "fetch_pot": ["auto"]}}})
                         if cookiefile: _o_c['cookiefile'] = cookiefile
                         if user_id is not None and progress_key: _o_c['progress_hooks'] = [make_progress_hook(user_id, progress_key)]
                         _o_c.update({'format': 'best', 'outtmpl': os.path.join(output_dir, f'%(id)s_client_{_client}.%(ext)s'), 'merge_output_format': 'mp4', 'ffmpeg_location': ffmpeg_path, 'max_filesize': cap_bytes})
@@ -5174,6 +5308,8 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                                 return [_p_c], 'client_' + _client, f"{os.path.getsize(_p_c)/(1024*1024):.1f}MB"
                     except Exception as _e_c:
                         last_err = _e_c
+                        if _diag_dl:
+                            _diag_stage("download: per-client attempt failed", f"client={_client} route={_route_c} {type(_e_c).__name__}: {str(_e_c)[:350]}")
                         continue
                 # all clients tried, none returned formats - fall through to IG/lux
         # Instagram-specific fallback for a single Reel/video after yt-dlp fails.
@@ -5189,12 +5325,18 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
 
         # Last-resort independent engine. V15: try it even when blocked - V11 skipped it when blocked.
         if not too_big:
-            lux_path = download_with_lux(url, output_dir, cap_bytes, cookiefile)
+            if _diag_dl:
+                _diag_stage("download: lux fallback starting", "timeout=60s")
+            lux_path = download_with_lux(url, output_dir, cap_bytes, cookiefile, timeout_sec=60 if _is_yt76 else 240)
+            if _diag_dl:
+                _diag_stage("download: lux fallback returned", f"path={'yes' if lux_path else 'none'}")
             if lux_path:
                 save_to_file_cache(url, "video", lux_path)  # PART 2
                 return [lux_path], "lux", f"{os.path.getsize(lux_path)/(1024*1024):.1f}MB"
 
         if yt_blocked:
+            if _diag_dl:
+                _diag_stage("download: blocked retry tiers starting", "sleep=5s then repeat tiers once")
             # RETRY: YouTube often blocks the 1st hit (429 / not-a-bot) but lets the 2nd through.
             # Wait 5s and retry the tiers once before giving up, so user doesn't have to resend.
             try:
@@ -6682,7 +6824,7 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     _diag_started = time.time()
     _diag_done = None
     _diag_watch_task = None
-    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG3)" if _diag_yt else "🔍 Checking link...")
+    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG4)" if _diag_yt else "🔍 Checking link...")
     if _diag_yt:
         _diag_begin(url, user_id, chat_id)
         _diag_done = asyncio.Event()
@@ -6902,7 +7044,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V97-DIAG3"
+BOT_VERSION = "V97-DIAG4"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
@@ -7148,6 +7290,32 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
     # PART 1: start progress poller (edits status_msg with clean text / admin debug)
     _progress_key = f"{user_id}_{int(time.time()*1000)}"
     _progress_task = asyncio.create_task(_poll_progress(bot, chat_id, status_msg, _progress_key, user_id))
+    _diag_dl_active = bool(dl_type == 'video' and _diag_is_youtube(url))
+    _diag_dl_started = time.time()
+    _diag_dl_done = None
+    _diag_dl_watch_task = None
+    async def _diag_finish_download(result):
+        if not _diag_dl_active:
+            return
+        try:
+            _elapsed_dl = time.time() - _diag_dl_started
+            if _diag_dl_done is not None:
+                _diag_dl_done.set()
+            if _diag_dl_watch_task is not None:
+                _diag_dl_watch_task.cancel()
+            _diag_end(result)
+            if _elapsed_dl >= 15 or str(result).startswith("error"):
+                await _diag_report(bot, "YouTube download finished", chat_id=ADMIN_ID)
+            else:
+                await _diag_send(bot, f"✅ {_DIAG_VERSION} YouTube download done in {_elapsed_dl:.1f}s\nVideo: {_diag_video_id(url) or 'unknown'}\nResult: {result}")
+        except Exception:
+            pass
+    if _diag_dl_active:
+        _diag_begin(url, user_id, chat_id, kind="download")
+        _diag_dl_done = asyncio.Event()
+        _diag_dl_watch_task = asyncio.create_task(_diag_watchdog(bot, chat_id, None, _diag_dl_started, _diag_dl_done, user_id=user_id, kind="download"))
+        await _diag_send(bot, f"🧪 {_DIAG_VERSION} YouTube download started\nVideo: {_diag_video_id(url) or 'unknown'}\nURL: {url}\nQuality: {_pref or 'auto'}\nAutomatic stall reports will come here.")
+        _diag_stage("download: awaiting engine thread", f"quality={_pref or 'auto'} timeout=420s")
     try:
         free_mb = shutil.disk_usage(".").free // (1024*1024)
         min_free = get_min_free_disk_mb()
@@ -7157,6 +7325,8 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
         LAST_CAROUSEL_TRACE.clear()
         file_paths, res, size = await asyncio.wait_for(
             asyncio.to_thread(download_media_engine, url, dl_type, effective_max_mb, user_id, _progress_key, _pref if dl_type == 'video' else None), timeout=420)
+        if _diag_dl_active:
+            _diag_stage("download: engine returned", f"files={len(file_paths or [])} res={res} size={size} elapsed={time.time() - _diag_dl_started:.1f}s")
         if user_id == ADMIN_ID and LAST_CAROUSEL_TRACE:
             try:
                 await bot.send_message(chat_id=chat_id, text="🧪 Carousel trace:\n" + "\n".join(LAST_CAROUSEL_TRACE)[:3500])
@@ -7186,6 +7356,7 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
             deduct_credits(user_id, credit_cost, is_batch=False)
             await bot.send_message(chat_id=chat_id, text=t["download_success"], reply_markup=kb)
             await send_meta_after(bot, chat_id, url, meta, user_id=user_id)
+            await _diag_finish_download(f"carousel ok res={res} size={size}")
             return True
         # =============================================
 
@@ -7245,8 +7416,13 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
         
         await bot.send_message(chat_id=chat_id, text=t["download_success"], reply_markup=kb)
         await send_meta_after(bot, chat_id, url, meta, user_id=user_id)
+        await _diag_finish_download(f"ok res={res} size={size}")
         return True
     except Exception as e:
+        try:
+            await _diag_finish_download(f"error {type(e).__name__}: {str(e)[:300]}")
+        except Exception:
+            pass
         try:
             _progress_task.cancel()
             _PROGRESS_STATE.pop(_progress_key, None)
@@ -8170,7 +8346,7 @@ async def on_telegram_error(update, context):
             _conflict_warned["ts"] = now
             logger.error(f"TELEGRAM CONFLICT: duplicate instance polling: {err}")
             try:
-                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG3). Then restart this one.")
+                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG4). Then restart this one.")
             except Exception: pass
             await _diag_report(context.bot, "telegram polling conflict / duplicate instance", chat_id=ADMIN_ID)
         return
@@ -8225,7 +8401,7 @@ def run_telegram_bot():
         asyncio.create_task(state_sync_loop())
         await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         asyncio.create_task(_diag_startup_report(app.bot))
-        print(f"Bot started! V97-DIAG3 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
+        print(f"Bot started! V97-DIAG4 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
         await asyncio.Event().wait()
     loop.run_until_complete(start_bot())
 
