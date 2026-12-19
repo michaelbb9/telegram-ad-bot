@@ -1,4 +1,16 @@
 # ============================================================
+# BOT V97-DIAG3-FIX2 - DIAG2 + YouTube metadata memory fix only.
+# Evidence from DIAG2: WARP warp=on, metadata extract_info started at cgroup 373MB/512MB,
+# 15s report 421MB/512MB, 30s report 512MB/512MB, then bot restarted and WARP files were wiped.
+# Cause targeted: metadata reused full download opts (7 clients + po_token=auto), which can pull
+# web/mweb/ios/android + Deno/JS challenge work into a 512MB instance during Checking link.
+# Fix: YouTube metadata only overrides to web_embedded,tv,android_vr + fetch_pot=never +
+# js_runtimes={} (no Deno) + ignore_no_formats_error=True, so the metadata card can still return
+# title/poster/views/likes/comments/duration even if downloadable formats are skipped.
+# YouTube download opts, other downloaders, metadata card format, WARP, and cookies are unchanged.
+# Fallback title/duration metadata for YouTube gets the same lightweight/no-Deno guard.
+# ============================================================
+# ============================================================
 # BOT V97-DIAG2-FIX1 - DIAG1 + first YouTube checking fix only.
 # Evidence from DIAG1: duplicate removed, WARP warp=on, Deno/cookies present,
 # stall inside metadata extract_info, then process restarted before 45s report.
@@ -98,7 +110,7 @@ logger = logging.getLogger(__name__)
 # ===== V97-DIAG1: Telegram diagnostics (YouTube checking only) =====
 import collections as _diag_collections
 import socket as _diag_socket
-_DIAG_VERSION = "V97-DIAG2"
+_DIAG_VERSION = "V97-DIAG3"
 _DIAG_BOOT_TIME = time.time()
 _DIAG_LOG = _diag_collections.deque(maxlen=250)
 _DIAG_LOCK = threading.Lock()
@@ -542,7 +554,7 @@ def _yt_proxy():
     except Exception:
         return None
 
-def _yt_ydl_opts_for_youtube(base_opts=None):
+def _yt_ydl_opts_for_youtube(base_opts=None, _diag_label=None):
     """V51: Search proved datacenter IP is root cause, not cookies/PO token.
     Two fixes we never tried:
     1) web_embedded + tv + android_vr clients need NO PO token (per yt-dlp PO Token Guide: web/mweb/tv_simply need GVS token, tv/web_embedded/android_vr don't).
@@ -560,7 +572,7 @@ def _yt_ydl_opts_for_youtube(base_opts=None):
         "quiet": True, "no_warnings": True,
     })
     # V51: WARP proxy for yt-dlp (if available) - fixes datacenter IP block
-    _diag_stage("youtube opts: resolving proxy", "clients=web_embedded,tv,android_vr,web,mweb,ios,android po_token=auto")
+    _diag_stage("youtube opts: resolving proxy", _diag_label or "clients=web_embedded,tv,android_vr,web,mweb,ios,android po_token=auto")
     try:
         _proxy = _yt_proxy()
         if _proxy:
@@ -2431,12 +2443,18 @@ def get_social_metadata(link):
         # V76: YouTube ONLY uses V51 opts. Everything else uses V35 plain opts exactly as before.
         _is_yt76 = ("youtube.com" in (link or "").lower() or "youtu.be" in (link or "").lower())
         if _is_yt76:
-            _diag_stage("metadata: building YouTube opts")
-            ydl_meta_opts = _yt_ydl_opts_for_youtube({"skip_download": True, "noplaylist": True, "socket_timeout": 15, "retries": 1, "extractor_retries": 1})
+            _diag_stage("metadata: building lightweight YouTube opts")
+            ydl_meta_opts = _yt_ydl_opts_for_youtube({"skip_download": True, "noplaylist": True, "socket_timeout": 15, "retries": 1, "extractor_retries": 1}, _diag_label="metadata override clients=web_embedded,tv,android_vr fetch_pot=never js_runtimes=none")
             try:
                 if os.path.exists("cookies.txt"): ydl_meta_opts["cookiefile"] = "cookies.txt"
             except Exception: pass
-            _diag_stage("metadata: opts ready", f"proxy={'yes' if ydl_meta_opts.get('proxy') else 'no'} cookies={'yes' if ydl_meta_opts.get('cookiefile') else 'no'} socket_timeout={ydl_meta_opts.get('socket_timeout')} retries={ydl_meta_opts.get('retries')} extractor_retries={ydl_meta_opts.get('extractor_retries')}")
+            # DIAG3-FIX2: metadata card does not need GVS format URLs, so do not spend
+            # 512MB-instance memory on web/mweb/ios/android PO-token/JS-challenge work.
+            # Download opts remain the full client list; this override is metadata only.
+            ydl_meta_opts["extractor_args"] = {"youtube": {"player_client": ["web_embedded", "tv", "android_vr"], "fetch_pot": ["never"]}}
+            ydl_meta_opts["js_runtimes"] = {}
+            ydl_meta_opts["ignore_no_formats_error"] = True
+            _diag_stage("metadata: opts ready", f"proxy={'yes' if ydl_meta_opts.get('proxy') else 'no'} cookies={'yes' if ydl_meta_opts.get('cookiefile') else 'no'} clients=web_embedded,tv,android_vr fetch_pot=never js_runtimes=none ignore_no_formats=True socket_timeout={ydl_meta_opts.get('socket_timeout')} retries={ydl_meta_opts.get('retries')} extractor_retries={ydl_meta_opts.get('extractor_retries')}")
         else:
             ydl_meta_opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True}
         if _is_yt76:
@@ -3055,9 +3073,21 @@ async def schedule_deletion(bot, chat_id, message_ids, delay):
 def fetch_url_metadata(url):
     ydl_opts = {'quiet': True, 'no_warnings': True, 'skip_download': True}
     _diag_yt_fb = _diag_is_youtube(url)
+    if _diag_yt_fb:
+        # DIAG3-FIX2: fallback is still YouTube checking, so keep it lightweight too.
+        # Direct/no-cookies fallback purpose is preserved; only heavy clients/Deno/PO are removed.
+        ydl_opts.update({
+            'noplaylist': True,
+            'socket_timeout': 15,
+            'retries': 1,
+            'extractor_retries': 1,
+            'ignore_no_formats_error': True,
+            'js_runtimes': {},
+            'extractor_args': {'youtube': {'player_client': ['web_embedded', 'tv', 'android_vr'], 'fetch_pot': ['never']}},
+        })
     try:
         if _diag_yt_fb:
-            _diag_stage("fallback metadata: extract_info starting", "plain direct opts, no WARP, no cookies, synchronous")
+            _diag_stage("fallback metadata: extract_info starting", "lightweight direct opts, no WARP, no cookies, no Deno/PO, synchronous")
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
             if 'entries' in info and info['entries']: info = info['entries'][0]
@@ -6652,7 +6682,7 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     _diag_started = time.time()
     _diag_done = None
     _diag_watch_task = None
-    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG2)" if _diag_yt else "🔍 Checking link...")
+    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG3)" if _diag_yt else "🔍 Checking link...")
     if _diag_yt:
         _diag_begin(url, user_id, chat_id)
         _diag_done = asyncio.Event()
@@ -6872,7 +6902,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V97-DIAG2"
+BOT_VERSION = "V97-DIAG3"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
@@ -8140,7 +8170,7 @@ async def on_telegram_error(update, context):
             _conflict_warned["ts"] = now
             logger.error(f"TELEGRAM CONFLICT: duplicate instance polling: {err}")
             try:
-                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG2). Then restart this one.")
+                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG3). Then restart this one.")
             except Exception: pass
             await _diag_report(context.bot, "telegram polling conflict / duplicate instance", chat_id=ADMIN_ID)
         return
@@ -8195,7 +8225,7 @@ def run_telegram_bot():
         asyncio.create_task(state_sync_loop())
         await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         asyncio.create_task(_diag_startup_report(app.bot))
-        print(f"Bot started! V97-DIAG2 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
+        print(f"Bot started! V97-DIAG3 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
         await asyncio.Event().wait()
     loop.run_until_complete(start_bot())
 
