@@ -1,4 +1,17 @@
 # ============================================================
+# BOT V97-DIAG9+WEB - exact DIAG9 working base + one small YouTube fix.
+# Evidence: Katana 9BBwSCiBX98 fails on DIAG12 and on DIAG9 the same way.
+# Checking/metadata ok (formats=4, storyboard only), visionos formats=0,
+# android_vr formats=0, meta_clients formats=4, web_embedded/tv_samsung
+# QuickJS formats=0 or 4, direct fails to extract player response.
+# Plain web client was never tried in the download chain.
+# Fix: only if the DIAG9 chain has NO candidate at all, try web with
+# cookies, web without cookies, tv QuickJS with cookies, and mweb QuickJS
+# with cookies, all on WARP, before the direct pass. If any DIAG9 way
+# already found a candidate, this round does not run.
+# Metadata, other platforms, cache, quality choice unchanged from DIAG9.
+# ============================================================
+# ============================================================
 # BOT V97-DIAG9-FIX8 - DIAG8 + metadata card AFTER the video (order only).
 # DIAG8 confirmed working: video + metadata downloaded, tested twice. Only annoyance:
 # metadata card arrived before the video because DIAG7 pre-sent it before the engine.
@@ -191,7 +204,7 @@ logger = logging.getLogger(__name__)
 # ===== V97-DIAG1: Telegram diagnostics (YouTube checking only) =====
 import collections as _diag_collections
 import socket as _diag_socket
-_DIAG_VERSION = "V97-DIAG9"
+_DIAG_VERSION = "V97-DIAG9+WEB"
 _DIAG_BOOT_TIME = time.time()
 _DIAG_LOG = _diag_collections.deque(maxlen=250)
 _DIAG_LOCK = threading.Lock()
@@ -5714,6 +5727,28 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
             _result = _try_candidates()
             if _result:
                 return _result
+            if not _candidates and _qjs_path:
+                # DIAG9+WEB: DIAG9 chain found no video at all (e.g. Katana
+                # 9BBwSCiBX98: every probe formats=0 or storyboard-only 4).
+                # Plain web client was never tried. One last WARP round.
+                _memory_trim("before web round")
+                if _diag_dl:
+                    _diag_stage("download: no candidate, web round starting", f"need_res={_need_res} {_diag_memory_info()}")
+                _web_attempts = []
+                if cookiefile:
+                    _web_attempts.append(("web_qjs_cookies", ["web"], True, "quickjs", "warp"))
+                _web_attempts.append(("web_qjs", ["web"], False, "quickjs", "warp"))
+                if cookiefile:
+                    _web_attempts += [
+                        ("tv_qjs_cookies", ["tv"], True, "quickjs", "warp"),
+                        ("mweb_qjs_cookies", ["mweb"], True, "quickjs", "warp"),
+                    ]
+                _result = _run_attempts(_web_attempts)
+                if _result:
+                    return _result
+                _result = _try_candidates()
+                if _result:
+                    return _result
             # WARP chain produced nothing downloadable: one direct pass with the
             # same no-Deno clients (covers a dead wireproxy), never Deno.
             _memory_trim("before direct chain")
@@ -7417,7 +7452,7 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     _diag_started = time.time()
     _diag_done = None
     _diag_watch_task = None
-    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG9)" if _diag_yt else "🔍 Checking link...")
+    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG9+WEB)" if _diag_yt else "🔍 Checking link...")
     if _diag_yt:
         _diag_begin(url, user_id, chat_id)
         _diag_done = asyncio.Event()
@@ -7646,7 +7681,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V97-DIAG9"
+BOT_VERSION = "V97-DIAG9+WEB"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
@@ -8995,7 +9030,7 @@ async def on_telegram_error(update, context):
             _conflict_warned["ts"] = now
             logger.error(f"TELEGRAM CONFLICT: duplicate instance polling: {err}")
             try:
-                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG9). Then restart this one.")
+                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG9+WEB). Then restart this one.")
             except Exception: pass
             await _diag_report(context.bot, "telegram polling conflict / duplicate instance", chat_id=ADMIN_ID)
         return
@@ -9051,7 +9086,7 @@ def run_telegram_bot():
         asyncio.create_task(_flush_pending_meta_cards(app.bot))
         await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         asyncio.create_task(_diag_startup_report(app.bot))
-        print(f"Bot started! V97-DIAG9 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
+        print(f"Bot started! V97-DIAG9+WEB Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
         await asyncio.Event().wait()
     loop.run_until_complete(start_bot())
 
