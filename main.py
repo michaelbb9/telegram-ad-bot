@@ -13,7 +13,16 @@
 # Metadata, other platforms, cache, quality choice unchanged.
 # ============================================================
 # ============================================================
-# BOT V97-DIAG9+WEB4 - DIAG9+WEB3 + real PO-token maker in POT round.
+# BOT V97-DIAG9+WEB4+X1+X1 - WEB4 + X/Twitter send timeout fix only.
+# Evidence: X meme download OK via fxtwitter 1 item, then DL error
+# telegram.error.TimedOut in _do_post. Download worked, sending failed.
+# Bot used default Telegram timeouts: read 5s, media write 20s.
+# Fix: read/write 60s, media write 180s, connect/pool 30s; carousel
+# send retries once on TimedOut/NetworkError after rewinding files.
+# YouTube, metadata, other downloaders unchanged from WEB4.
+# ============================================================
+# ============================================================
+# BOT V97-DIAG9+WEB4+X1 - DIAG9+WEB3 + real PO-token maker in POT round.
 # Evidence WEB3: qjs used 124-140MB, puzzle no longer the blocker; tv and
 # mweb warn formats skipped missing URL (SABR), web only images, embed
 # disabled by owner, no-cookies ways bot-blocked. fetch_pot=auto did
@@ -25,7 +34,7 @@
 # Working DIAG9 ways, metadata, other platforms, cache unchanged.
 # ============================================================
 # ============================================================
-# BOT V97-DIAG9+WEB4 - DIAG9+WEB2 + qjs puzzle room 64MB -> 160MB.
+# BOT V97-DIAG9+WEB4+X1 - DIAG9+WEB2 + qjs puzzle room 64MB -> 160MB.
 # Evidence WEB2 warn lines, Gmail video qUHfgH6y8G0: no-cookies ways say
 # "Sign in to confirm you're not a bot"; web_embedded cookies says owner
 # disabled playback on other websites; tv_samsung_qjs_cookies says
@@ -36,7 +45,7 @@
 # Working DIAG9 ways, metadata, other platforms, cache unchanged.
 # ============================================================
 # ============================================================
-# BOT V97-DIAG9+WEB4 - exact DIAG9 working base + one small YouTube fix.
+# BOT V97-DIAG9+WEB4+X1 - exact DIAG9 working base + one small YouTube fix.
 # Evidence: Katana 9BBwSCiBX98 fails on DIAG12 and on DIAG9 the same way.
 # Checking/metadata ok (formats=4, storyboard only), visionos formats=0,
 # android_vr formats=0, meta_clients formats=4, web_embedded/tv_samsung
@@ -241,7 +250,7 @@ logger = logging.getLogger(__name__)
 # ===== V97-DIAG1: Telegram diagnostics (YouTube checking only) =====
 import collections as _diag_collections
 import socket as _diag_socket
-_DIAG_VERSION = "V97-DIAG9+WEB4"
+_DIAG_VERSION = "V97-DIAG9+WEB4+X1"
 _DIAG_BOOT_TIME = time.time()
 _DIAG_LOG = _diag_collections.deque(maxlen=250)
 _DIAG_LOCK = threading.Lock()
@@ -5211,6 +5220,19 @@ async def _send_items(bot, chat_id, items, caption=None):
     """items: [{'kind': photo|video|document, 'src': file handle OR file_id}].
     Albums of 10. Returns [{'kind','file_id','message_id'}]."""
     out = []
+    # WEB4+X1: one retry if Telegram send times out (X memes).
+    async def _send_retry(_make_coro, _srcs):
+        try:
+            return await _make_coro()
+        except Exception as _e_send:
+            if type(_e_send).__name__ not in ("TimedOut", "NetworkError"):
+                raise
+            logger.warning(f"send timed out, retry once: {_e_send}")
+            for _src in _srcs:
+                try: _src.seek(0)
+                except Exception: pass
+            await asyncio.sleep(2)
+            return await _make_coro()
     albumable = [i for i in items if i["kind"] in ("photo", "video")]
     docs = [i for i in items if i["kind"] == "document"]
     first = True
@@ -5220,17 +5242,16 @@ async def _send_items(bot, chat_id, items, caption=None):
         if len(chunk) == 1:
             it = chunk[0]
             if it["kind"] == "video":
-                msgs = [await bot.send_video(chat_id=chat_id, video=it["src"], supports_streaming=True, **cap)]
+                msgs = [await _send_retry(lambda: bot.send_video(chat_id=chat_id, video=it["src"], supports_streaming=True, **cap), [it["src"]])]
             else:
-                msgs = [await bot.send_photo(chat_id=chat_id, photo=it["src"], **cap)]
+                msgs = [await _send_retry(lambda: bot.send_photo(chat_id=chat_id, photo=it["src"], **cap), [it["src"]])]
         else:
-            media = [_media(it["kind"], it["src"], **(cap if j == 0 else {})) for j, it in enumerate(chunk)]
-            msgs = list(await bot.send_media_group(chat_id=chat_id, media=media))
+            msgs = list(await _send_retry(lambda: bot.send_media_group(chat_id=chat_id, media=[_media(it["kind"], it["src"], **(cap if j == 0 else {})) for j, it in enumerate(chunk)]), [it["src"] for it in chunk]))
         out += [x for x in (_item_from_msg(m) for m in msgs) if x]
         first = False
         await asyncio.sleep(1)
     for it in docs:
-        m = await bot.send_document(chat_id=chat_id, document=it["src"])
+        m = await _send_retry(lambda it=it: bot.send_document(chat_id=chat_id, document=it["src"]), [it["src"]])
         x = _item_from_msg(m)
         if x: out.append(x)
     return out
@@ -7621,7 +7642,7 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     _diag_started = time.time()
     _diag_done = None
     _diag_watch_task = None
-    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG9+WEB4)" if _diag_yt else "🔍 Checking link...")
+    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG9+WEB4+X1)" if _diag_yt else "🔍 Checking link...")
     if _diag_yt:
         _diag_begin(url, user_id, chat_id)
         _diag_done = asyncio.Event()
@@ -7850,7 +7871,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V97-DIAG9+WEB4"
+BOT_VERSION = "V97-DIAG9+WEB4+X1"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
@@ -8291,7 +8312,7 @@ async def cached_download_and_send(bot, chat_id, user_id, url, dl_type, t, credi
         elif "MTPROTO_PEER" in str(e): err = "⚠️ Send /start to this bot once, then send the link again."
         elif "SITE_BLOCKED" in str(e): err = "⚠️ This site is blocking downloads from our server right now. Please try again later."
         elif "YOUTUBE_NO_FORMATS" in str(e): err = "⚠️ YouTube didn't return a playable response for this video. It may be restricted, age-gated, or YouTube is blocking this server right now. Try again later or try a different link."
-        elif isinstance(e, (asyncio.TimeoutError, TimeoutError)): err = "⚠️ This is taking too long, so I stopped. Please try again later."
+        elif isinstance(e, (asyncio.TimeoutError, TimeoutError)) or type(e).__name__ in ("TimedOut", "NetworkError"): err = "⚠️ Sending was slow and timed out. Please send the link again."
         else: err = t["error_generic"]
         kb = get_main_keyboard(get_lang(user_id), user_id == ADMIN_ID)
         # V16: edit_message_text cannot carry a ReplyKeyboard (only Inline). Edit text only, then send a new msg with kb so grid re-appears.
@@ -9199,7 +9220,7 @@ async def on_telegram_error(update, context):
             _conflict_warned["ts"] = now
             logger.error(f"TELEGRAM CONFLICT: duplicate instance polling: {err}")
             try:
-                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG9+WEB4). Then restart this one.")
+                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG9+WEB4+X1). Then restart this one.")
             except Exception: pass
             await _diag_report(context.bot, "telegram polling conflict / duplicate instance", chat_id=ADMIN_ID)
         return
@@ -9210,7 +9231,9 @@ def run_telegram_bot():
     asyncio.set_event_loop(loop)
     async def start_bot():
         clean_downloads_startup()
-        app = Application.builder().token(BOT_TOKEN).build()
+        app = (Application.builder().token(BOT_TOKEN)
+               .read_timeout(60).write_timeout(60).media_write_timeout(180)
+               .connect_timeout(30).pool_timeout(30).build())
         try:
             from telegram import BotCommand
             await app.bot.set_my_commands([BotCommand("start", "Start bot"), BotCommand("filetolink", "Create a File-to-Link"), BotCommand("language", "Choose language"), BotCommand("stats", "View download balance"), BotCommand("ytdiag", "YouTube diagnostics")])
@@ -9255,7 +9278,7 @@ def run_telegram_bot():
         asyncio.create_task(_flush_pending_meta_cards(app.bot))
         await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         asyncio.create_task(_diag_startup_report(app.bot))
-        print(f"Bot started! V97-DIAG9+WEB4 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
+        print(f"Bot started! V97-DIAG9+WEB4+X1 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
         await asyncio.Event().wait()
     loop.run_until_complete(start_bot())
 
