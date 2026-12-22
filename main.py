@@ -13,7 +13,20 @@
 # Metadata, other platforms, cache, quality choice unchanged.
 # ============================================================
 # ============================================================
-# BOT V97-DIAG9+WEB4+X1+X1 - WEB4 + X/Twitter send timeout fix only.
+# BOT V97-DIAG9+WEB4+X1+M1+M1 - X1 + music download death fix only.
+# Evidence: tap music Download -> "Downloading" -> bot startup report.
+# Bot dies and restarts during music. Video/X work.
+# Cause: music audio still used old heavy way: 7 YouTube clients,
+# fetch_pot=auto, Deno JS work, 5 formats x 2 routes = up to 10 extracts.
+# Same Deno memory death video had in DIAG6 on 512MB.
+# Fix (YouTube audio/music only): light video order - visionos,
+# android_vr, web_embedded/tv/android_vr cookies, all js_runtimes={}
+# (no Deno), fetch_pot=never, one bestaudio try per client, then
+# small QuickJS web_embedded/tv_samsung last. No Deno in music.
+# YouTube video, X, metadata, other platforms, cache unchanged.
+# ============================================================
+# ============================================================
+# BOT V97-DIAG9+WEB4+X1+M1+X1 - WEB4 + X/Twitter send timeout fix only.
 # Evidence: X meme download OK via fxtwitter 1 item, then DL error
 # telegram.error.TimedOut in _do_post. Download worked, sending failed.
 # Bot used default Telegram timeouts: read 5s, media write 20s.
@@ -22,7 +35,7 @@
 # YouTube, metadata, other downloaders unchanged from WEB4.
 # ============================================================
 # ============================================================
-# BOT V97-DIAG9+WEB4+X1 - DIAG9+WEB3 + real PO-token maker in POT round.
+# BOT V97-DIAG9+WEB4+X1+M1 - DIAG9+WEB3 + real PO-token maker in POT round.
 # Evidence WEB3: qjs used 124-140MB, puzzle no longer the blocker; tv and
 # mweb warn formats skipped missing URL (SABR), web only images, embed
 # disabled by owner, no-cookies ways bot-blocked. fetch_pot=auto did
@@ -34,7 +47,7 @@
 # Working DIAG9 ways, metadata, other platforms, cache unchanged.
 # ============================================================
 # ============================================================
-# BOT V97-DIAG9+WEB4+X1 - DIAG9+WEB2 + qjs puzzle room 64MB -> 160MB.
+# BOT V97-DIAG9+WEB4+X1+M1 - DIAG9+WEB2 + qjs puzzle room 64MB -> 160MB.
 # Evidence WEB2 warn lines, Gmail video qUHfgH6y8G0: no-cookies ways say
 # "Sign in to confirm you're not a bot"; web_embedded cookies says owner
 # disabled playback on other websites; tv_samsung_qjs_cookies says
@@ -45,7 +58,7 @@
 # Working DIAG9 ways, metadata, other platforms, cache unchanged.
 # ============================================================
 # ============================================================
-# BOT V97-DIAG9+WEB4+X1 - exact DIAG9 working base + one small YouTube fix.
+# BOT V97-DIAG9+WEB4+X1+M1 - exact DIAG9 working base + one small YouTube fix.
 # Evidence: Katana 9BBwSCiBX98 fails on DIAG12 and on DIAG9 the same way.
 # Checking/metadata ok (formats=4, storyboard only), visionos formats=0,
 # android_vr formats=0, meta_clients formats=4, web_embedded/tv_samsung
@@ -250,7 +263,7 @@ logger = logging.getLogger(__name__)
 # ===== V97-DIAG1: Telegram diagnostics (YouTube checking only) =====
 import collections as _diag_collections
 import socket as _diag_socket
-_DIAG_VERSION = "V97-DIAG9+WEB4+X1"
+_DIAG_VERSION = "V97-DIAG9+WEB4+X1+M1"
 _DIAG_BOOT_TIME = time.time()
 _DIAG_LOG = _diag_collections.deque(maxlen=250)
 _DIAG_LOCK = threading.Lock()
@@ -5439,54 +5452,72 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
         # Now: YouTube audio gets same idea as V78 video - WARP format-chain, then DIRECT format-chain, each with 30s socket timeout, fail fast.
         # Non-YouTube audio keeps V15 exact behaviour.
         if _is_yt76:
-            _audio_formats = ['bestaudio/best', 'bestaudio[ext=m4a]/bestaudio/best', 'best', 'bv*+ba/b', 'worst']
+            # M1 MUSIC FIX: no Deno, light clients first, one try per client.
             _audio_last_err = None
             _audio_blocked = False
-            # Build two opt-sets: WARP (V78 YouTube opts) then DIRECT (V35 plain, no WARP, no extractor_args)
-            _audio_opt_sets = []
-            try:
-                _warp_audio = _yt_ydl_opts_for_youtube({'http_headers': http_headers, 'socket_timeout': 30})
-                if cookiefile: _warp_audio['cookiefile'] = cookiefile
-                if user_id is not None and progress_key: _warp_audio['progress_hooks'] = [make_progress_hook(user_id, progress_key)]
-                _audio_opt_sets.append(_warp_audio)
-            except Exception:
-                pass
-            _direct_audio = {'quiet': True, 'no_warnings': True, 'http_headers': http_headers, 'socket_timeout': 30}
-            if cookiefile: _direct_audio['cookiefile'] = cookiefile
-            if user_id is not None and progress_key: _direct_audio['progress_hooks'] = [make_progress_hook(user_id, progress_key)]
-            _audio_opt_sets.append(_direct_audio)
-            for _oi, _base_audio_opts in enumerate(_audio_opt_sets):
-                for _fmt in _audio_formats:
-                    try:
-                        _opts_a = dict(_base_audio_opts)
-                        _opts_a.update({'format': _fmt, 'outtmpl': os.path.join(output_dir, '%(id)s.%(ext)s'), 'postprocessors': [{'key': 'FFmpegExtractAudio', 'preferredcodec': 'mp3', 'preferredquality': '192'}], 'ffmpeg_location': ffmpeg_path, 'max_filesize': cap_bytes})
-                        with yt_dlp.YoutubeDL(_opts_a) as ydl:
-                            info = ydl.extract_info(url, download=True)
-                            base = os.path.splitext(ydl.prepare_filename(info))[0]
-                            path = f"{base}.mp3"
-                            if os.path.exists(path):
-                                if os.path.getsize(path) > cap_bytes:
-                                    os.remove(path)
-                                    raise ValueError("FILE_TOO_LARGE")
-                                save_to_file_cache(url, "audio", path)
-                                return [path], "audio", f"{os.path.getsize(path)/(1024*1024):.1f}MB"
-                        raise ValueError("FILE_NOT_FOUND")
-                    except ValueError:
+            _audio_proxy = None
+            try: _audio_proxy = _yt_proxy()
+            except Exception: _audio_proxy = None
+            _audio_attempts = [
+                ("visionos", ["visionos"], False, "none"),
+                ("android_vr", ["android_vr"], False, "none"),
+                ("meta_clients", ["web_embedded", "tv", "android_vr"], True, "none"),
+                ("web_embedded_qjs", ["web_embedded"], False, "quickjs"),
+                ("tv_samsung_qjs", ["tv_samsung"], False, "quickjs"),
+            ]
+            if cookiefile:
+                _audio_attempts.append(("web_embedded_qjs_cookies", ["web_embedded"], True, "quickjs"))
+            _qjs_audio = None
+            _qjs_audio_checked = False
+            for _alabel, _aclients, _acookies, _aruntime in _audio_attempts:
+                try:
+                    _opts_a = {'quiet': True, 'no_warnings': True, 'http_headers': http_headers, 'socket_timeout': 20, 'retries': 1, 'extractor_retries': 1, 'fragment_retries': 3}
+                    if _audio_proxy: _opts_a['proxy'] = _audio_proxy
+                    if _acookies and cookiefile: _opts_a['cookiefile'] = cookiefile
+                    _opts_a['extractor_args'] = {'youtube': {'player_client': list(_aclients), 'fetch_pot': ['never']}}
+                    if _aruntime == "quickjs":
+                        if not _qjs_audio_checked:
+                            _qjs_audio_checked = True
+                            try: _qjs_audio = _ensure_qjs()
+                            except Exception: _qjs_audio = None
+                        if not _qjs_audio:
+                            continue
+                        _opts_a['js_runtimes'] = {'quickjs': {'path': _qjs_audio}}
+                        try:
+                            if not _yt_ejs_available(): _opts_a['remote_components'] = {'ejs:github'}
+                        except Exception: pass
+                    else:
+                        _opts_a['js_runtimes'] = {}
+                    if user_id is not None and progress_key: _opts_a['progress_hooks'] = [make_progress_hook(user_id, progress_key)]
+                    _opts_a.update({'format': 'bestaudio/best', 'outtmpl': os.path.join(output_dir, '%(id)s.%(ext)s'), 'postprocessors': [{'key': 'FFmpegExtractAudio', 'preferredcodec': 'mp3', 'preferredquality': '192'}], 'ffmpeg_location': ffmpeg_path, 'max_filesize': cap_bytes})
+                    logger.info(f"Music audio attempt {_alabel} clients={','.join(_aclients)} runtime={_aruntime} cookies={bool(_opts_a.get('cookiefile'))} proxy={bool(_audio_proxy)}")
+                    with yt_dlp.YoutubeDL(_opts_a) as ydl:
+                        info = ydl.extract_info(url, download=True)
+                        base = os.path.splitext(ydl.prepare_filename(info))[0]
+                        path = f"{base}.mp3"
+                        if os.path.exists(path):
+                            if os.path.getsize(path) > cap_bytes:
+                                os.remove(path)
+                                raise ValueError("FILE_TOO_LARGE")
+                            save_to_file_cache(url, "audio", path)
+                            return [path], "audio", f"{os.path.getsize(path)/(1024*1024):.1f}MB"
+                    raise ValueError("FILE_NOT_FOUND")
+                except ValueError as _ve:
+                    if str(_ve) == "FILE_TOO_LARGE":
                         raise
-                    except Exception as _ae:
-                        _audio_last_err = _ae
-                        _m = str(_ae).lower()
-                        if ("not a bot" in _m or "sign in to confirm" in _m or "429" in _m or "403" in _m or "forbidden" in _m or "failed to extract" in _m or "player response" in _m or "no video formats" in _m or "unable to download" in _m or "requested format" in _m):
-                            _audio_blocked = True
-                        # Try next format in same opt-set, then next opt-set. No long sleep - fail fast.
-                        continue
-                # Between WARP and DIRECT, tiny pause so we do not hammer
-                if _oi == 0:
-                    try:
-                        import time as _t_a
-                        _t_a.sleep(2)
-                    except Exception:
-                        pass
+                    _audio_last_err = _ve
+                    logger.warning(f"Music audio {_alabel} no file, next client")
+                except Exception as _ae:
+                    _audio_last_err = _ae
+                    _m = str(_ae).lower()
+                    if ("not a bot" in _m or "sign in to confirm" in _m or "429" in _m or "403" in _m or "forbidden" in _m or "failed to extract" in _m or "player response" in _m or "no video formats" in _m or "unable to download" in _m or "requested format" in _m):
+                        _audio_blocked = True
+                    logger.warning(f"Music audio {_alabel} failed: {type(_ae).__name__}: {str(_ae)[:250]}")
+                try:
+                    import gc as _gc_audio
+                    _gc_audio.collect()
+                except Exception:
+                    pass
             if _audio_blocked:
                 raise ValueError("SITE_BLOCKED")
             if _audio_last_err is not None:
@@ -7642,7 +7673,7 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     _diag_started = time.time()
     _diag_done = None
     _diag_watch_task = None
-    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG9+WEB4+X1)" if _diag_yt else "🔍 Checking link...")
+    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG9+WEB4+X1+M1)" if _diag_yt else "🔍 Checking link...")
     if _diag_yt:
         _diag_begin(url, user_id, chat_id)
         _diag_done = asyncio.Event()
@@ -7871,7 +7902,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V97-DIAG9+WEB4+X1"
+BOT_VERSION = "V97-DIAG9+WEB4+X1+M1"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
@@ -9220,7 +9251,7 @@ async def on_telegram_error(update, context):
             _conflict_warned["ts"] = now
             logger.error(f"TELEGRAM CONFLICT: duplicate instance polling: {err}")
             try:
-                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG9+WEB4+X1). Then restart this one.")
+                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG9+WEB4+X1+M1). Then restart this one.")
             except Exception: pass
             await _diag_report(context.bot, "telegram polling conflict / duplicate instance", chat_id=ADMIN_ID)
         return
@@ -9278,7 +9309,7 @@ def run_telegram_bot():
         asyncio.create_task(_flush_pending_meta_cards(app.bot))
         await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         asyncio.create_task(_diag_startup_report(app.bot))
-        print(f"Bot started! V97-DIAG9+WEB4+X1 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
+        print(f"Bot started! V97-DIAG9+WEB4+X1+M1 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
         await asyncio.Event().wait()
     loop.run_until_complete(start_bot())
 
