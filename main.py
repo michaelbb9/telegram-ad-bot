@@ -1,4 +1,19 @@
 # ============================================================
+# BOT V97-DIAG9+WEB4+X1+M2 - M1 + cheap cookie/direct ways + WEB5 POT.
+# Evidence video mUMZanK8MiY: visionos/android_vr no-cookies = sign in
+# not bot; cookie clients = formats 3-4 storyboard only, real formats
+# skipped missing URL (SABR); POT mweb/tv missing URL, web n challenge
+# failed; total 381s. Bot never tried visionos/android_vr WITH cookies,
+# nor visionos/android_vr DIRECT (no WARP) early. Those are no-JS, fast.
+# Evidence song gmDZ0XTidT4: SITE_BLOCKED, real reason hidden.
+# Fix: video+music try visionos/android_vr cookies, then direct, before
+# QuickJS. Music swaps tv_samsung_qjs for web_qjs_cookies, and
+# SITE_BLOCKED now carries last real error. Video POT round gets WEB5:
+# mweb, web_creator cookies, tv_simply no-cookies, web cookies, pot
+# lines kept in warn report, plugin modules listed. Working first ways,
+# X, metadata, other platforms, cache unchanged. No Deno added.
+# ============================================================
+# ============================================================
 # BOT V97-DIAG9+WEB2 - DIAG9+WEB + last-round HLS/POT ways + warnings.
 # Evidence: Gmail video qUHfgH6y8G0 (49s, not a Short) fails every probe
 # formats=0 or storyboard-only 4, including plain web/tv/mweb round, while
@@ -13,7 +28,7 @@
 # Metadata, other platforms, cache, quality choice unchanged.
 # ============================================================
 # ============================================================
-# BOT V97-DIAG9+WEB4+X1+M1+M1 - X1 + music download death fix only.
+# BOT V97-DIAG9+WEB4+X1+M2+M1 - X1 + music download death fix only.
 # Evidence: tap music Download -> "Downloading" -> bot startup report.
 # Bot dies and restarts during music. Video/X work.
 # Cause: music audio still used old heavy way: 7 YouTube clients,
@@ -26,7 +41,7 @@
 # YouTube video, X, metadata, other platforms, cache unchanged.
 # ============================================================
 # ============================================================
-# BOT V97-DIAG9+WEB4+X1+M1+X1 - WEB4 + X/Twitter send timeout fix only.
+# BOT V97-DIAG9+WEB4+X1+M2+X1 - WEB4 + X/Twitter send timeout fix only.
 # Evidence: X meme download OK via fxtwitter 1 item, then DL error
 # telegram.error.TimedOut in _do_post. Download worked, sending failed.
 # Bot used default Telegram timeouts: read 5s, media write 20s.
@@ -35,7 +50,7 @@
 # YouTube, metadata, other downloaders unchanged from WEB4.
 # ============================================================
 # ============================================================
-# BOT V97-DIAG9+WEB4+X1+M1 - DIAG9+WEB3 + real PO-token maker in POT round.
+# BOT V97-DIAG9+WEB4+X1+M2 - DIAG9+WEB3 + real PO-token maker in POT round.
 # Evidence WEB3: qjs used 124-140MB, puzzle no longer the blocker; tv and
 # mweb warn formats skipped missing URL (SABR), web only images, embed
 # disabled by owner, no-cookies ways bot-blocked. fetch_pot=auto did
@@ -47,7 +62,7 @@
 # Working DIAG9 ways, metadata, other platforms, cache unchanged.
 # ============================================================
 # ============================================================
-# BOT V97-DIAG9+WEB4+X1+M1 - DIAG9+WEB2 + qjs puzzle room 64MB -> 160MB.
+# BOT V97-DIAG9+WEB4+X1+M2 - DIAG9+WEB2 + qjs puzzle room 64MB -> 160MB.
 # Evidence WEB2 warn lines, Gmail video qUHfgH6y8G0: no-cookies ways say
 # "Sign in to confirm you're not a bot"; web_embedded cookies says owner
 # disabled playback on other websites; tv_samsung_qjs_cookies says
@@ -58,7 +73,7 @@
 # Working DIAG9 ways, metadata, other platforms, cache unchanged.
 # ============================================================
 # ============================================================
-# BOT V97-DIAG9+WEB4+X1+M1 - exact DIAG9 working base + one small YouTube fix.
+# BOT V97-DIAG9+WEB4+X1+M2 - exact DIAG9 working base + one small YouTube fix.
 # Evidence: Katana 9BBwSCiBX98 fails on DIAG12 and on DIAG9 the same way.
 # Checking/metadata ok (formats=4, storyboard only), visionos formats=0,
 # android_vr formats=0, meta_clients formats=4, web_embedded/tv_samsung
@@ -263,7 +278,7 @@ logger = logging.getLogger(__name__)
 # ===== V97-DIAG1: Telegram diagnostics (YouTube checking only) =====
 import collections as _diag_collections
 import socket as _diag_socket
-_DIAG_VERSION = "V97-DIAG9+WEB4+X1+M1"
+_DIAG_VERSION = "V97-DIAG9+WEB4+X1+M2"
 _DIAG_BOOT_TIME = time.time()
 _DIAG_LOG = _diag_collections.deque(maxlen=250)
 _DIAG_LOCK = threading.Lock()
@@ -810,7 +825,8 @@ def _ensure_bgutil_pot():
         _yt_plugins.load_all_plugins()
         _ver = subprocess.run([_bin, "--version"], capture_output=True, text=True, timeout=15)
         _ver_txt = ((_ver.stdout or "") + (_ver.stderr or "")).strip().splitlines()
-        _diag_stage("bgutil: ready", f"bin_size={os.path.getsize(_bin)} plugin_parent={_parent} version={_ver_txt[0][:100] if _ver_txt else 'unknown'}")
+        _plug_mods = ",".join(sorted(m for m in sys.modules if m.startswith("yt_dlp_plugins."))) or "none"
+        _diag_stage("bgutil: ready", f"bin_size={os.path.getsize(_bin)} plugin_parent={_parent} version={_ver_txt[0][:100] if _ver_txt else 'unknown'} plugin_modules={_plug_mods}")
         _BGUTIL_POT_PATH = _bin
         return _BGUTIL_POT_PATH
     except Exception as e:
@@ -5458,21 +5474,32 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
             _audio_proxy = None
             try: _audio_proxy = _yt_proxy()
             except Exception: _audio_proxy = None
+            # M2: cheap no-JS cookie/direct ways before QuickJS.
             _audio_attempts = [
-                ("visionos", ["visionos"], False, "none"),
-                ("android_vr", ["android_vr"], False, "none"),
-                ("meta_clients", ["web_embedded", "tv", "android_vr"], True, "none"),
-                ("web_embedded_qjs", ["web_embedded"], False, "quickjs"),
-                ("tv_samsung_qjs", ["tv_samsung"], False, "quickjs"),
+                ("visionos", ["visionos"], False, "none", "warp"),
+                ("android_vr", ["android_vr"], False, "none", "warp"),
             ]
             if cookiefile:
-                _audio_attempts.append(("web_embedded_qjs_cookies", ["web_embedded"], True, "quickjs"))
+                _audio_attempts += [
+                    ("visionos_cookies", ["visionos"], True, "none", "warp"),
+                    ("android_vr_cookies", ["android_vr"], True, "none", "warp"),
+                ]
+            _audio_attempts.append(("meta_clients", ["web_embedded", "tv", "android_vr"], True, "none", "warp"))
+            _audio_attempts.append(("visionos_direct", ["visionos"], False, "none", "direct"))
+            if cookiefile:
+                _audio_attempts.append(("visionos_direct_cookies", ["visionos"], True, "none", "direct"))
+            _audio_attempts.append(("web_embedded_qjs", ["web_embedded"], False, "quickjs", "warp"))
+            if cookiefile:
+                _audio_attempts += [
+                    ("web_embedded_qjs_cookies", ["web_embedded"], True, "quickjs", "warp"),
+                    ("web_qjs_cookies", ["web"], True, "quickjs", "warp"),
+                ]
             _qjs_audio = None
             _qjs_audio_checked = False
-            for _alabel, _aclients, _acookies, _aruntime in _audio_attempts:
+            for _alabel, _aclients, _acookies, _aruntime, _aroute in _audio_attempts:
                 try:
                     _opts_a = {'quiet': True, 'no_warnings': True, 'http_headers': http_headers, 'socket_timeout': 20, 'retries': 1, 'extractor_retries': 1, 'fragment_retries': 3}
-                    if _audio_proxy: _opts_a['proxy'] = _audio_proxy
+                    if _audio_proxy and _aroute != "direct": _opts_a['proxy'] = _audio_proxy
                     if _acookies and cookiefile: _opts_a['cookiefile'] = cookiefile
                     _opts_a['extractor_args'] = {'youtube': {'player_client': list(_aclients), 'fetch_pot': ['never']}}
                     if _aruntime == "quickjs":
@@ -5490,7 +5517,7 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                         _opts_a['js_runtimes'] = {}
                     if user_id is not None and progress_key: _opts_a['progress_hooks'] = [make_progress_hook(user_id, progress_key)]
                     _opts_a.update({'format': 'bestaudio/best', 'outtmpl': os.path.join(output_dir, '%(id)s.%(ext)s'), 'postprocessors': [{'key': 'FFmpegExtractAudio', 'preferredcodec': 'mp3', 'preferredquality': '192'}], 'ffmpeg_location': ffmpeg_path, 'max_filesize': cap_bytes})
-                    logger.info(f"Music audio attempt {_alabel} clients={','.join(_aclients)} runtime={_aruntime} cookies={bool(_opts_a.get('cookiefile'))} proxy={bool(_audio_proxy)}")
+                    logger.info(f"Music audio attempt {_alabel} route={_aroute} runtime={_aruntime}")
                     with yt_dlp.YoutubeDL(_opts_a) as ydl:
                         info = ydl.extract_info(url, download=True)
                         base = os.path.splitext(ydl.prepare_filename(info))[0]
@@ -5519,7 +5546,7 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                 except Exception:
                     pass
             if _audio_blocked:
-                raise ValueError("SITE_BLOCKED")
+                raise ValueError(f"SITE_BLOCKED: {str(_audio_last_err)[:250] if _audio_last_err else 'no detail'}")
             if _audio_last_err is not None:
                 raise _audio_last_err
             raise ValueError("FILE_NOT_FOUND")
@@ -5740,10 +5767,16 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                 # formats=4 gave no reason. Capture them for the report.
                 def __init__(self):
                     self.msgs = []
+                    self.pot_msgs = []
+                def _keep_pot(self, _m):
+                    _t = str(_m or "").strip()
+                    _low = _t.lower()
+                    if "[pot" in _low or "po token" in _low or "pot provider" in _low:
+                        self.pot_msgs.append(_t[:220])
                 def debug(self, _m):
-                    pass
+                    self._keep_pot(_m)
                 def info(self, _m):
-                    pass
+                    self._keep_pot(_m)
                 def warning(self, _m):
                     _t = str(_m or "").replace("WARNING: ", "").strip()
                     if _t:
@@ -5753,7 +5786,8 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                     if _t:
                         self.msgs.append(_t[:220])
                 def text(self):
-                    return " || ".join(self.msgs[-3:])[:320] or "none"
+                    _parts = self.pot_msgs[-2:] + self.msgs[-2:]
+                    return " || ".join(_parts)[:420] or "none"
 
             def _probe_attempt(_label, _clients, _use_cookies, _runtime, _route="warp", _sort_override=None, _fetch_pot="never", _allow_hls=False, _pot_cli=None):
                 _warn_logger = _YtWarnLogger()
@@ -5767,7 +5801,7 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                 _eff_sort = _sort_override or _sort_res
                 _opts.update({
                     'extractor_args': {'youtube': {'player_client': list(_clients), 'fetch_pot': [_fetch_pot]}, **({'youtubepot-bgutilcli': {'cli_path': [_pot_cli]}} if _pot_cli else {})},
-                    'logger': _warn_logger, 'no_warnings': False,
+                    'logger': _warn_logger, 'no_warnings': False, 'verbose': bool(_pot_cli),
                     'ignore_no_formats_error': True,
                     'socket_timeout': 20, 'retries': 1, 'extractor_retries': 1, 'fragment_retries': 3,
                     'format': _HLS_FMT if _allow_hls else _SAFE_FMT, 'format_sort': [f'res:{_eff_sort}'],
@@ -5887,6 +5921,24 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
             ])
             if _result:
                 return _result
+            # M2: cheap no-JS ways never tried: visionos/android_vr with
+            # cookies (login fix), then direct no-WARP (IP fix), before
+            # slow QuickJS. Only reached when first ways gave no file.
+            _cheap_attempts = []
+            if cookiefile:
+                _cheap_attempts += [
+                    ("visionos_cookies", ["visionos"], True, "none", "warp"),
+                    ("android_vr_cookies", ["android_vr"], True, "none", "warp"),
+                ]
+            _cheap_attempts += [
+                ("visionos_direct", ["visionos"], False, "none", "direct"),
+                ("android_vr_direct", ["android_vr"], False, "none", "direct"),
+            ]
+            if cookiefile:
+                _cheap_attempts.append(("visionos_direct_cookies", ["visionos"], True, "none", "direct"))
+            _result = _run_attempts(_cheap_attempts)
+            if _result:
+                return _result
             _best_untried = next((_c for _c in _candidates if _c[0] not in _download_tried), None)
             _headroom = _cgroup_headroom_mb()
             if _best_untried and _headroom < 220:
@@ -5962,8 +6014,9 @@ def download_media_engine(url: str, download_type: str, max_mb=None, user_id=Non
                     _diag_stage("download: pot maker ready" if _pot_cli else "download: pot maker missing, auto only", f"cli={'yes' if _pot_cli else 'no'}")
                 _result = _run_attempts([
                     ("mweb_pot_cookies", ["mweb"], True, "quickjs", "warp", None, "auto", False, _pot_cli),
+                    ("web_creator_pot_cookies", ["web_creator"], True, "quickjs", "warp", None, "auto", False, _pot_cli),
+                    ("tv_simply_pot", ["tv_simply"], False, "quickjs", "warp", None, "auto", False, _pot_cli),
                     ("web_pot_cookies", ["web"], True, "quickjs", "warp", None, "auto", False, _pot_cli),
-                    ("tv_pot_cookies", ["tv"], True, "quickjs", "warp", None, "auto", False, _pot_cli),
                 ])
                 if _result:
                     return _result
@@ -7673,7 +7726,7 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     _diag_started = time.time()
     _diag_done = None
     _diag_watch_task = None
-    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG9+WEB4+X1+M1)" if _diag_yt else "🔍 Checking link...")
+    status_preview = await update.message.reply_text("🔍 Checking link... (V97-DIAG9+WEB4+X1+M2)" if _diag_yt else "🔍 Checking link...")
     if _diag_yt:
         _diag_begin(url, user_id, chat_id)
         _diag_done = asyncio.Event()
@@ -7902,7 +7955,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     txt = (f"📊 **ADVANCED ADMIN**\n\n• Total: **{total_users}**\n• 24h Active: **{active_24hr}**\n• Ad Mode: **{mode}**\n\n📢 **Ad Split:**\n• Monetag: **{adsgram_count}**\n• Adsterra: **{adsterra_count}**\n\n🖥️ **Render:**\n• Used: **{used_mb}MB**\n• Free: **{free_mb}MB**\n• Host: **{host_free}MB**\n• Active: **{active_downloads}/{MAX_CONCURRENT_SHORT}**\n• Queue: **{download_queue.qsize()}**\n• Cache: **{len(cache)}** files\n• Hits: **{total_hits}** saved\n• Flood: **{len(flood_data)}**\n• Banned: **{len(banned)}**\n\n🎞️ **Video Vault:** `{VIDEO_VAULT_ID}`\n🏆 **Top 10:**\n{top_text}")
     await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=get_main_keyboard("en", True))
 
-BOT_VERSION = "V97-DIAG9+WEB4+X1+M1"
+BOT_VERSION = "V97-DIAG9+WEB4+X1+M2"
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     track_user_activity(update.message.from_user.id)
@@ -9251,7 +9304,7 @@ async def on_telegram_error(update, context):
             _conflict_warned["ts"] = now
             logger.error(f"TELEGRAM CONFLICT: duplicate instance polling: {err}")
             try:
-                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG9+WEB4+X1+M1). Then restart this one.")
+                await context.bot.send_message(chat_id=ADMIN_ID, text="\u26a0\ufe0f DUPLICATE BOT DETECTED\n\nAnother Render service is polling with the same bot token. That is why buttons feel slow - half your presses go to the OLD instance.\n\nOpen Render \u2192 Services \u2192 suspend/delete the duplicate service (keep only the one running V97-DIAG9+WEB4+X1+M2). Then restart this one.")
             except Exception: pass
             await _diag_report(context.bot, "telegram polling conflict / duplicate instance", chat_id=ADMIN_ID)
         return
@@ -9309,7 +9362,7 @@ def run_telegram_bot():
         asyncio.create_task(_flush_pending_meta_cards(app.bot))
         await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         asyncio.create_task(_diag_startup_report(app.bot))
-        print(f"Bot started! V97-DIAG9+WEB4+X1+M1 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
+        print(f"Bot started! V97-DIAG9+WEB4+X1+M2 Cloud Sync Vault={VIDEO_VAULT_ID} Backup={PRIVATE_CHANNEL_ID} Free {get_free_disk_mb()}MB")
         await asyncio.Event().wait()
     loop.run_until_complete(start_bot())
 
